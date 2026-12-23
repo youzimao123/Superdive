@@ -5,6 +5,9 @@ __pycache__/
 runs/
 .pytest_cache/
 build/
+build-ondir/
 dist/
+dist-ondir/
+_internal/
 *.spec
 Superdive.exe

@@ -2,10 +2,10 @@
 setlocal
 cd /d "%~dp0"
 
-rem Requires PyInstaller in the project venv:  .venv\Scripts\python.exe -m pip install pyinstaller
+rem Single-file build -> dist\Superdive.exe  (slower first start: it unpacks itself)
 ".venv\Scripts\python.exe" -m PyInstaller --noconfirm --clean --onefile --console ^
   --name Superdive --paths . --distpath dist --workpath build ^
   packaging\superdive_exe.py
 if errorlevel 1 exit /b 1
-copy /Y "dist\Superdive.exe" "Superdive.exe" >nul
-echo Built: %CD%\Superdive.exe
+echo Single-file build: %CD%\dist\Superdive.exe
+echo For the fast-starting project-root version, run build-fast-exe.cmd

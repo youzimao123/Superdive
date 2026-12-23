@@ -15,7 +15,7 @@
 - **急停**：live 时连按两次 **Esc** 立即停；也有 `--max-steps`、`--max-seconds` 上限。
 - **日志**：每一步的动作、结果、截图尺寸写进 `runs/<时间>/steps.jsonl`；截图默认不存盘，`--keep-frames` 才保存 JPEG。
 - **离线可测**：自带 `mock` 规划器和本地 mock HTTP 服务，不填 API Key 也能验证整条链路。
-- **可执行文件**：项目根目录已有 `Superdive.exe` 单文件控制台程序，双击进入交互问答，也可以带命令行参数运行。
+- **可执行文件**：项目根目录已有 `Superdive.exe`（快速启动版，需要旁边的 `_internal` 文件夹），双击进入交互问答，也可以带命令行参数运行。
 
 ## 快速开始
 
@@ -23,7 +23,7 @@
 
 ### 直接运行 Superdive.exe
 
-项目根目录已经打包好 **`Superdive.exe`**（约 59 MB，单文件，PyInstaller 打包）：
+项目根目录已经打包好 **`Superdive.exe`**（PyInstaller 目录模式，exe 约 18 MB，配套的 `_internal` 文件夹约 105 MB；**这两个东西要放在一起**，启动约 1 秒）：
 
 - **双击 `Superdive.exe`**：进入交互问答——输入任务，然后选择「只预览」或「真的执行（live）」。如果还没配模型，会询问是否先用离线 mock 试跑。
 - **在 PowerShell 里带参数运行**（和 `python -m superdive` 的参数完全一样）：
@@ -35,7 +35,9 @@ cd D:\Superdive
 .\Superdive.exe --planner mock --live --yes --task "离线演练"
 ```
 
-重新打包：运行 `.\build-exe.cmd`（需要本机已装 PyInstaller，本机 `.venv` 已可用）。打包产物是 `dist\Superdive.exe`，并复制到项目根目录。
+想要**只有一个 exe 文件**的版本，见 `dist\Superdive.exe`（约 59 MB，PyInstaller 单文件模式）。单文件版首次启动会先自解压到临时目录，大概要等 10 秒左右，黑窗时不要急着关。
+
+重新打包：`.\build-fast-exe.cmd` 重新生成项目根目录的快速启动版；`.\build-exe.cmd` 生成 `dist\Superdive.exe` 单文件版。两者都需要本机 PyInstaller，本机 `.venv` 已可用。
 
 ### 用 Python 直接运行（开发用）
 

@@ -92,11 +92,15 @@ def _finish(code: int, interactive: bool) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    try:
-        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
-    except Exception:
-        pass
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            if stream.isatty():
+                # Keep the native Windows console stream, but never let prompts sit in a buffer.
+                stream.reconfigure(line_buffering=True, write_through=True)
+            else:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
     if getattr(sys, "frozen", False):
         load_dotenv(Path(sys.executable).resolve().with_name(".env"))
     load_dotenv(Path.cwd() / ".env")
