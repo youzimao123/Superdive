@@ -1,0 +1,93 @@
+from __future__ import annotations
+
+import json
+import threading
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+from superdive.capture import Frame
+from superdive.planner import OpenAICompatiblePlanner, PlannerFormatError, extract_text, parse_plan
+
+
+def make_frame() -> Frame:
+    return Frame(
+        index=7, captured_at=0.0, width=1280, height=800,
+        screen_width=2560, screen_height=1600, cursor=(500, 600),
+        digest="x", jpeg=b"\xff\xd8fakejpeg",
+    )
+
+
+class ParseTests(unittest.TestCase):
+    def test_parse_fenced_json(self):
+        self.assertEqual(parse_plan('```json\n{"action":"done","summary":"ok"}\n```')["action"], "done")
+
+    def test_parse_json_with_chatter(self):
+        value = parse_plan('I will click.\n{"thought":"x","action":"click","x":1,"y":2}\nDone.')
+        self.assertEqual(value["action"], "click")
+        self.assertEqual(value["x"], 1)
+
+    def test_parse_invalid_raises(self):
+        with self.assertRaises(PlannerFormatError):
+            parse_plan("not json at all")
+
+    def test_extract_text(self):
+        self.assertEqual(extract_text("abc"), "abc")
+        self.assertEqual(extract_text([{"type": "text", "text": "a"}, {"type": "image_url", "image_url": {"url": "x"}}]), "a")
+
+
+class HttpPlannerTests(unittest.TestCase):
+    def setUp(self):
+        received = {}
+        self.received = received
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                return
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length).decode("utf-8"))
+                received["path"] = self.path
+                received["auth"] = self.headers.get("Authorization")
+                received["body"] = body
+                content = '{"thought":"test ok","action":"done","summary":"完成"}'
+                payload = {"choices": [{"message": {"role": "assistant", "content": "```json\n" + content + "\n```"}}],
+                           "usage": {"total_tokens": 42}}
+                raw = json.dumps(payload).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=2)
+
+    def test_openai_compatible_request_and_parse(self):
+        port = self.server.server_address[1]
+        planner = OpenAICompatiblePlanner(
+            base_url="http://127.0.0.1:%d/v1" % port, model="mock-vision", api_key="test-key", timeout=5.0
+        )
+        result = planner.plan("do the thing", make_frame(), [], dry_run=True)
+        self.assertEqual(result["action"], "done")
+        self.assertEqual(result["summary"], "完成")
+        self.assertEqual(planner.last_usage["total_tokens"], 42)
+        self.assertEqual(self.received["path"], "/v1/chat/completions")
+        self.assertEqual(self.received["auth"], "Bearer test-key")
+        body = self.received["body"]
+        self.assertEqual(body["model"], "mock-vision")
+        user_content = body["messages"][1]["content"]
+        self.assertEqual(user_content[1]["type"], "image_url")
+        self.assertTrue(user_content[1]["image_url"]["url"].startswith("data:image/jpeg;base64,"))
+        self.assertIn("DRY RUN", user_content[0]["text"])
+        self.assertIn("POINTER IN SCREENSHOT: 250,300", user_content[0]["text"])
+
+
+if __name__ == "__main__":
+    unittest.main()
