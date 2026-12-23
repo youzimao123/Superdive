@@ -20,6 +20,12 @@ from .safety import KillSwitch
 from .capture import ScreenSampler
 
 
+def _default_runs_dir() -> str:
+    if getattr(sys, "frozen", False):
+        return str(Path(sys.executable).resolve().parent / "runs")
+    return "runs"
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="superdive",
@@ -42,7 +48,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-seconds", type=float, default=120.0, help="live 模式最长运行秒数，默认 120")
     parser.add_argument("--live", action="store_true", help="真正执行鼠标/键盘动作（默认只预览下一步，不执行）")
     parser.add_argument("--yes", action="store_true", help="配合 --live：跳过启动前的确认输入")
-    parser.add_argument("--runs-dir", default="runs", help="日志和可选截图保存目录，默认 ./runs")
+    parser.add_argument("--runs-dir", default=_default_runs_dir(), help="日志和可选截图保存目录，默认 ./runs")
     parser.add_argument("--keep-frames", action="store_true", help="把每一步发给模型的截图保存到 run 目录")
     parser.add_argument("--capture-test", action="store_true", help="只截取一张屏幕截图并保存，验证采集是否正常")
     return parser
@@ -76,15 +82,27 @@ def _fmt_action(action: dict[str, Any] | None, raw: Any) -> str:
     return json.dumps(shown, ensure_ascii=False)
 
 
+def _finish(code: int, interactive: bool) -> int:
+    if interactive:
+        try:
+            input("\n按回车关闭窗口...")
+        except (EOFError, KeyboardInterrupt):
+            print("")
+    return code
+
+
 def main(argv: list[str] | None = None) -> int:
     try:
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
         sys.stderr.reconfigure(encoding="utf-8", errors="replace")
     except Exception:
         pass
+    if getattr(sys, "frozen", False):
+        load_dotenv(Path(sys.executable).resolve().with_name(".env"))
     load_dotenv(Path.cwd() / ".env")
     parser = _build_parser()
     args = parser.parse_args(argv)
+    interactive = False
 
     if args.capture_test:
         try:
@@ -93,7 +111,40 @@ def main(argv: list[str] | None = None) -> int:
             print("截屏测试失败：%s: %s" % (type(exc).__name__, exc), file=sys.stderr)
             return 1
     if not args.task:
-        parser.error("需要 --task，或者用 --capture-test 只测试截屏")
+        if not (sys.stdin is not None and sys.stdin.isatty()):
+            parser.error("需要 --task，或者用 --capture-test 只测试截屏")
+        interactive = True
+        print("Superdive %s — 交互模式" % __version__)
+        try:
+            task = input("请输入任务（例如：打开记事本，输入 hello）：").strip()
+        except (EOFError, KeyboardInterrupt):
+            print("")
+            return 1
+        if not task:
+            print("没有输入任务，退出。")
+            return _finish(1, interactive)
+        args.task = task
+        if args.planner == "openai":
+            key = _resolve_openai_key(args.api_key_env)
+            if not key or not args.model:
+                print("\n还没有配置真实视觉模型（.env 里的 SUPERDIVE_API_KEY / SUPERDIVE_MODEL）。")
+                try:
+                    answer = input("先用离线 mock 规划器跑一次？[Y/n] ").strip().lower()
+                except (EOFError, KeyboardInterrupt):
+                    answer = ""
+                if answer in ("", "y", "yes"):
+                    args.planner = "mock"
+                else:
+                    print("已取消。")
+                    return _finish(2, interactive)
+        if not args.live:
+            try:
+                answer = input("要真正操作鼠标键盘吗？直接回车=只预览（推荐）；输入 live=真实执行：").strip().lower()
+            except (EOFError, KeyboardInterrupt):
+                answer = ""
+            if answer in ("live", "y", "yes"):
+                args.live = True
+                args.yes = True
     if not (0.1 <= args.fps <= 10.0):
         parser.error("--fps 必须在 0.1 到 10 之间")
     if not (0 <= args.jpeg_quality <= 95):
@@ -112,11 +163,11 @@ def main(argv: list[str] | None = None) -> int:
                   "  在项目根目录的 .env 里填写 SUPERDIVE_API_KEY=...（可参考 .env.example），\n"
                   "  或者在 PowerShell 里：$env:SUPERDIVE_API_KEY = '...' 后重试。\n"
                   "  没有 Key 也可以先用 --planner mock 离线试跑。", file=sys.stderr)
-            return 2
+            return _finish(2, interactive)
         if not args.model:
             print("缺少模型名：请在 .env 设置 SUPERDIVE_MODEL，或使用 --model 参数。\n"
                   "  模型必须能接受图片输入（OpenAI 兼容的 image_url 内容块）。", file=sys.stderr)
-            return 2
+            return _finish(2, interactive)
         planner = OpenAICompatiblePlanner(base_url=args.base_url, model=args.model, api_key=api_key)
 
     mode_label = "LIVE（会真的操作鼠标键盘）" if args.live else "DRY-RUN（只预览下一步，不执行）"
@@ -137,7 +188,7 @@ def main(argv: list[str] | None = None) -> int:
                 answer = ""
             if answer != "yes":
                 print("已取消，未执行任何操作。")
-                return 1
+                return _finish(1, interactive)
     print("")
 
     run_dir = Path(args.runs_dir) / time.strftime("%Y%m%d-%H%M%S")
@@ -201,7 +252,7 @@ def main(argv: list[str] | None = None) -> int:
     except KeyboardInterrupt:
         print("\n已收到 Ctrl+C，中断。")
         print("日志：%s" % log_path.resolve())
-        return 130
+        return _finish(130, interactive)
     finally:
         sampler.stop()
         if kill_switch is not None:
@@ -211,30 +262,30 @@ def main(argv: list[str] | None = None) -> int:
     if result.status == "done":
         print("完成（%d 步，%.1fs）：%s" % (result.steps, result.elapsed, result.message))
         print("日志：%s" % log_path.resolve())
-        return 0
+        return _finish(0, interactive)
     if result.status == "preview":
         print("预览结束：没有执行任何鼠标/键盘动作。")
         print(" —— 这只代表模型建议的下一步。确认没问题后加 --live 才会真正执行。")
         print("日志：%s" % log_path.resolve())
-        return 0
+        return _finish(0, interactive)
     if result.status == "stopped":
         print("已急停（%d 步，%.1fs）。" % (result.steps, result.elapsed))
         print("日志：%s" % log_path.resolve())
-        return 130
+        return _finish(130, interactive)
     if result.status == "timeout":
         print("超时停止（%d 步）：%s" % (result.steps, result.message))
         print("日志：%s" % log_path.resolve())
-        return 1
+        return _finish(1, interactive)
     if result.status == "max_steps":
         print("达到最大步数停止（%d 步）。" % result.steps)
         print("日志：%s" % log_path.resolve())
-        return 1
+        return _finish(1, interactive)
     print("出错：%s" % result.message)
     if "模型调用失败" in result.message:
         print("提示：检查 .env 里的 SUPERDIVE_BASE_URL / SUPERDIVE_MODEL / SUPERDIVE_API_KEY，"
               "并确认模型支持图片输入。")
     print("日志：%s" % log_path.resolve())
-    return 1
+    return _finish(1, interactive)
 
 
 if __name__ == "__main__":

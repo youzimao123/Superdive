@@ -15,10 +15,29 @@
 - **急停**：live 时连按两次 **Esc** 立即停；也有 `--max-steps`、`--max-seconds` 上限。
 - **日志**：每一步的动作、结果、截图尺寸写进 `runs/<时间>/steps.jsonl`；截图默认不存盘，`--keep-frames` 才保存 JPEG。
 - **离线可测**：自带 `mock` 规划器和本地 mock HTTP 服务，不填 API Key 也能验证整条链路。
+- **可执行文件**：项目根目录已有 `Superdive.exe` 单文件控制台程序，双击进入交互问答，也可以带命令行参数运行。
 
 ## 快速开始
 
 项目已带 `.venv`（基于本机 Python 3.11，复用已安装的 Pillow 和 httpx，无需联网安装）。
+
+### 直接运行 Superdive.exe
+
+项目根目录已经打包好 **`Superdive.exe`**（约 59 MB，单文件，PyInstaller 打包）：
+
+- **双击 `Superdive.exe`**：进入交互问答——输入任务，然后选择「只预览」或「真的执行（live）」。如果还没配模型，会询问是否先用离线 mock 试跑。
+- **在 PowerShell 里带参数运行**（和 `python -m superdive` 的参数完全一样）：
+
+```powershell
+cd D:\Superdive
+.\Superdive.exe --capture-test
+.\Superdive.exe --planner mock --task "打开记事本输入 hello"
+.\Superdive.exe --planner mock --live --yes --task "离线演练"
+```
+
+重新打包：运行 `.\build-exe.cmd`（需要本机已装 PyInstaller，本机 `.venv` 已可用）。打包产物是 `dist\Superdive.exe`，并复制到项目根目录。
+
+### 用 Python 直接运行（开发用）
 
 ```powershell
 cd D:\Superdive

@@ -4,3 +4,7 @@ __pycache__/
 .env
 runs/
 .pytest_cache/
+build/
+dist/
+*.spec
+Superdive.exe
