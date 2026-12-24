@@ -9,7 +9,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import patch
 
 from superdive.capture import Frame
-from superdive.planner import OpenAICompatiblePlanner, PlannerFormatError, extract_text, parse_plan
+from superdive.planner import OpenAICompatiblePlanner, PlannerError, PlannerFormatError, extract_text, parse_plan
 
 
 def make_frame() -> Frame:
@@ -179,6 +179,16 @@ class ThinkingToggleTests(unittest.TestCase):
             body = planner._body("task", make_frame(), [], True, stream=False)
             self.assertNotIn("thinking", body)
 
+    def test_ark_official_disables_thinking_too(self):
+        with patch.dict(os.environ, {"SUPERDIVE_THINKING": "auto"}):
+            planner = OpenAICompatiblePlanner(
+                base_url="https://ark.cn-beijing.volces.com/api/v3",
+                model="doubao-seed-2-2-turbo-261215", api_key="test",
+            )
+            self.assertTrue(planner.send_thinking_disabled)
+            body = planner._body("task", make_frame(), [], True, stream=False)
+            self.assertEqual(body["thinking"], {"type": "disabled"})
+
     def test_env_can_restore_provider_thinking_default(self):
         with patch.dict(os.environ, {"SUPERDIVE_THINKING": "default"}):
             planner = OpenAICompatiblePlanner(
@@ -186,6 +196,26 @@ class ThinkingToggleTests(unittest.TestCase):
             )
             self.assertFalse(planner.send_thinking_disabled)
             self.assertNotIn("thinking", planner._body("task", make_frame(), [], True, stream=False))
+
+    def test_console_url_is_rejected_with_helpful_message(self):
+        planner = OpenAICompatiblePlanner(
+            base_url="https://console.volcengine.com/v1", model="Doubao-Seed-Realtime-1.0", api_key="test",
+            stream=False,
+        )
+        with self.assertRaises(PlannerError) as ctx:
+            planner.plan("打开豆包", make_frame(), [])
+        self.assertIn("网页控制台", str(ctx.exception))
+        self.assertIn("ark.cn-beijing.volces.com", str(ctx.exception))
+
+    def test_realtime_model_is_rejected_with_helpful_message(self):
+        planner = OpenAICompatiblePlanner(
+            base_url="https://ark.cn-beijing.volces.com/api/v3", model="Doubao-Seed-Realtime-1.0",
+            api_key="test", stream=False,
+        )
+        with self.assertRaises(PlannerError) as ctx:
+            planner.plan("打开豆包", make_frame(), [])
+        self.assertIn("Realtime", str(ctx.exception))
+        self.assertIn("Chat Completions", str(ctx.exception))
 
 
 if __name__ == "__main__":

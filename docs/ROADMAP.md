@@ -2,7 +2,7 @@
 
 目标：在 Windows 上独立运行的 **OpenAI Skydive 高保真复刻**——顶部常驻输入条、边看边做、随时打断改向、屏幕教学层；自有品牌与实现，不使用官方闭源服务或资源。
 
-当前状态：**v0.2.5：M1 外壳；M2 流式/计时/延迟诊断；DeepSeek 思考兼容；动作后稳定窗 + launch 优先；launch 后自动把目标窗口切到前台。**
+当前状态：**v0.2.6：M1 外壳；M2 流式/计时/延迟诊断；DeepSeek 思考兼容；动作后稳定窗 + launch 优先；launch 后自动切目标窗口到前台；增加火山方舟地址/Realtime 型号校验与豆包视觉模型配置指引。**
 
 ## 已完成
 
@@ -69,6 +69,14 @@
 - [x] 找到目标窗口后恢复最小化、临时 TOPMOST→NOTOPMOST、AttachThreadInput + SetForegroundWindow + BringWindowToTop 激活，并返回是否成功聚焦
 - [x] 失败时返回明确说明（找到但无法聚焦 / 暂无可见窗口），不再假装已经打开到前台
 - [x] 实测：豆包窗口原本在 Edge 后面时，`launch 豆包` 后前台标题变成「豆包」；DeepSeek 下一动作从乱点“对话”变为合理点击输入框
+
+### v0.2.6 火山方舟 / 豆包配置保护（2026-12-24）
+
+- [x] 设置表单拦截 `console.*` 网页控制台 Base URL、带 `/chat/completions` 的 Base URL、含 `realtime` 的模型名，并给出正确示例
+- [x] planner 请求前同样做这两项预检；3xx 重定向返回明确“Base URL 可能不是 API 地址”的提示
+- [x] 火山方舟 `ark.*.volces.com` 与 DeepSeek 官方端点一样自动关闭思考模式，避免 `reasoning_content` 挤爆 `max_tokens`
+- [x] 正确配置记录：`https://ark.cn-beijing.volces.com/api/v3`；模型需在方舟控制台开通（示例视觉模型 `doubao-seed-2-2-turbo-261215` / `doubao-seed-evolving`）
+- [x] 实测当前账号的火山 Key 在正确 Ark `/models` 可用（HTTP 200，55 个目录模型），但上述两个视觉模型尚未开通（`ModelNotOpen`）；`Doubao-Seed-Realtime-1.0` 不在 Ark Chat 模型目录里
 
 ## 下一步
 

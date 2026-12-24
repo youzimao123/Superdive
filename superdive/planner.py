@@ -163,13 +163,17 @@ class OpenAICompatiblePlanner:
         # official endpoint by default. SUPERDIVE_THINKING=default restores provider defaults.
         thinking = os.environ.get("SUPERDIVE_THINKING", "auto").strip().lower()
         host = (urlsplit(self.base_url).hostname or "").lower()
+        deepseek_host = host == "api.deepseek.com" or host.endswith(".deepseek.com")
+        ark_host = host == "ark.cn-beijing.volces.com" or (host.startswith("ark.") and host.endswith(".volces.com"))
         if thinking in ("0", "off", "disabled", "none"):
             self.send_thinking_disabled = True
         elif thinking in ("auto", ""):
-            self.send_thinking_disabled = host == "api.deepseek.com" or host.endswith(".deepseek.com")
+            # Ark's Doubao thinking models similarly default to reasoning_content; the
+            # JSON-action loop wants thinking off. SUPERDIVE_THINKING=default restores it.
+            self.send_thinking_disabled = deepseek_host or ark_host
         else:
             self.send_thinking_disabled = False
-        if not self.send_thinking_disabled and (host == "api.deepseek.com" or host.endswith(".deepseek.com")):
+        if not self.send_thinking_disabled and (deepseek_host or ark_host):
             # Thinking mode needs room for reasoning_content plus the final JSON action.
             self.max_tokens = max(self.max_tokens, 2048)
         self._stream_fallback = False
@@ -272,6 +276,13 @@ class OpenAICompatiblePlanner:
         except httpx.HTTPError as exc:
             raise PlannerError("请求模型端点失败：%s: %s" % (type(exc).__name__, str(exc)[:200])) from exc
         timing["request_seconds"] = round(time.monotonic() - started, 3)
+        if 300 <= response.status_code < 400:
+            location = response.headers.get("location", "")
+            raise PlannerError(
+                "模型端点返回 HTTP %d 重定向%s。Base URL 可能不是模型 API 地址"
+                "（不要填网页控制台 / 带登录的页面），请填 OpenAI 兼容的 API 基础地址。" % (
+                    response.status_code, (" → " + location) if location else "")
+            )
         if response.status_code >= 400:
             detail = response.text[:400].replace("\n", " ")
             raise PlannerError("模型端点返回 HTTP %d：%s" % (response.status_code, detail))
@@ -306,6 +317,14 @@ class OpenAICompatiblePlanner:
             with self._http().stream("POST", self.base_url + "/chat/completions",
                                      headers=headers, json=stream_body) as response:
                 timing["ttfb_seconds"] = round(time.monotonic() - started, 3)
+                if 300 <= response.status_code < 400:
+                    response.read()
+                    location = response.headers.get("location", "")
+                    raise PlannerError(
+                        "模型端点返回 HTTP %d 重定向%s。Base URL 可能不是模型 API 地址"
+                        "（不要填网页控制台 / 带登录的页面），请填 OpenAI 兼容的 API 基础地址。" % (
+                            response.status_code, (" → " + location) if location else "")
+                    )
                 if response.status_code >= 400:
                     response.read()
                     detail = response.text[:400].replace("\n", " ")
@@ -432,6 +451,18 @@ class OpenAICompatiblePlanner:
         self.last_text = None
         self.last_usage = None
         self.last_timing = {}
+        host = (urlsplit(self.base_url).hostname or "").lower()
+        if host.startswith("console.") or ".console." in host:
+            raise PlannerError(
+                "Base URL 看起来是网页控制台（%s），不是模型 API。\n"
+                "火山方舟请填 https://ark.cn-beijing.volces.com/api/v3；DeepSeek 官方请填 https://api.deepseek.com。"
+                % host
+            )
+        if "realtime" in self.model.lower():
+            raise PlannerError(
+                "模型名 %r 是实时音视频/实时对话模型，通常走 WebSocket 实时协议，不是 Chat Completions。"
+                "Superdive 当前只支持支持图片输入的 Chat Completions 视觉模型，请换用普通视觉对话模型。" % self.model
+            )
         body = self._body(task, frame, history, dry_run, stream=False)
         headers = self._headers()
         fallback_reason: str | None = None

@@ -13,6 +13,7 @@ from pathlib import Path
 from tkinter import font as tkfont
 from tkinter import messagebox
 from typing import Any
+from urllib.parse import urlsplit
 
 from PIL import Image, ImageDraw, ImageFilter, ImageOps, ImageTk
 
@@ -542,6 +543,32 @@ class SuperdiveApp:
                     return
                 if not model_value or not key_out:
                     messagebox.showwarning("还缺信息", "真实模型需要模型名和 API Key。\n没有的话可以先选「离线演示（mock）」。", parent=dlg)
+                    return
+                host = (urlsplit(base_value).hostname or "").lower()
+                if host.startswith("console.") or ".console." in host:
+                    messagebox.showwarning(
+                        "Base URL 不是 API 地址",
+                        "这是网页控制台地址，不是模型 API。\n\n"
+                        "火山方舟请填：https://ark.cn-beijing.volces.com/api/v3\n"
+                        "DeepSeek 官方请填：https://api.deepseek.com\n\n"
+                        "模型名要填该平台已开通、支持图片输入的 Chat 模型；Realtime 型号当前不走 Chat Completions。",
+                        parent=dlg,
+                    )
+                    return
+                if base_value.rstrip("/").endswith("/chat/completions"):
+                    messagebox.showwarning(
+                        "Base URL 只要填到基础地址",
+                        "不要带 /chat/completions，程序会自动拼接。\n例如：https://ark.cn-beijing.volces.com/api/v3",
+                        parent=dlg,
+                    )
+                    return
+                if "realtime" in model_value.lower():
+                    messagebox.showwarning(
+                        "Realtime 型号当前不支持",
+                        "Doubao-Seed-Realtime 等实时音视频模型走 WebSocket 实时协议，不是 Chat Completions；"
+                        "当前 Superdive 不能直接调用。\n\n请换成支持图片输入的普通对话/视觉模型。",
+                        parent=dlg,
+                    )
                     return
                 try:
                     update_dotenv(self.env_path, {
