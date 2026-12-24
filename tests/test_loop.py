@@ -7,6 +7,7 @@ import io
 
 from PIL import Image
 
+from superdive.actions import ActionError
 from superdive.capture import Frame
 from superdive.loop import _screens_visually_same, run_task
 
@@ -85,6 +86,39 @@ class FakeExecutor:
 
     def execute(self, action, frame, stop_event=None):
         self.calls.append(action["action"])
+        return "did " + action["action"]
+
+
+class ElevatedTargetExecutor(FakeExecutor):
+    """Fails every click the way an elevated window does, after a wait can pass."""
+
+    def execute(self, action, frame, stop_event=None):
+        self.calls.append(action["action"])
+        if action["action"] == "wait":
+            return "waited"
+        raise ActionError(
+            "无法操作“Watt Toolkit”：它正在以管理员权限运行（WinError 5）",
+            kind="target_elevated",
+            hint="请以管理员身份启动 Superdive 后重试，或关闭这个程序的加速/提权进程；不要反复重试。",
+            target={"root_hwnd": 123, "title": "Watt Toolkit", "process": "Steam++.exe", "elevated": True},
+            winerror=5,
+        )
+
+
+class OnceSuccessfulExecutor(FakeExecutor):
+    """Fail the first and fourth click; the click between them makes progress."""
+
+    def __init__(self):
+        super().__init__()
+        self.click_count = 0
+
+    def execute(self, action, frame, stop_event=None):
+        self.calls.append(action["action"])
+        if action["action"] == "click":
+            self.click_count += 1
+            if self.click_count in (1, 4):
+                raise ActionError("窗口拒绝了点击", kind="window_rejected", hint="请换个控件。",
+                                  target={"root_hwnd": 7}, winerror=5)
         return "did " + action["action"]
 
 
@@ -270,6 +304,54 @@ class LoopTests(unittest.TestCase):
         self.assertEqual(result.status, "stopped")
         self.assertEqual(result.steps, 0)
         self.assertEqual(result.message, "已急停")
+
+    def test_repeated_same_failure_stops_even_when_successful_waits_separate_attempts(self):
+        planner = ScriptedPlanner([
+            {"action": "click", "x": 5, "y": 6},
+            {"action": "wait", "seconds": 0.01},
+            {"action": "click", "x": 7, "y": 8},
+            {"action": "wait", "seconds": 0.01},
+            {"action": "click", "x": 9, "y": 10},
+        ])
+        executor = ElevatedTargetExecutor()
+        events = []
+        result = run_task("task", planner, FakeSampler(), executor=executor, dry_run=False,
+                          max_steps=6, settle_seconds=0.0, on_step=events.append)
+        self.assertEqual(result.status, "stalled")
+        self.assertEqual(result.steps, 3)
+        self.assertEqual(executor.calls, ["click", "wait", "click"])
+        self.assertEqual(planner.calls, 3)
+        self.assertIn("连续 2 次同类操作失败", result.message)
+        self.assertIn("管理员身份启动", result.message)
+        self.assertEqual(events[-1]["error_details"]["kind"], "target_elevated")
+        self.assertEqual(events[-1]["error_details"]["winerror"], 5)
+        self.assertEqual(events[-1]["error_details"]["target"]["title"], "Watt Toolkit")
+
+    def test_failure_streak_resets_after_a_successful_state_changing_action(self):
+        planner = ScriptedPlanner([
+            {"action": "click", "x": 1, "y": 1},
+            {"action": "click", "x": 2, "y": 2},
+            {"action": "wait", "seconds": 0.01},
+            {"action": "click", "x": 3, "y": 3},
+            {"action": "wait", "seconds": 0.01},
+            {"action": "done", "summary": "recovered"},
+        ])
+        executor = OnceSuccessfulExecutor()
+        result = run_task("task", planner, FakeSampler(), executor=executor, dry_run=False,
+                          max_steps=6, settle_seconds=0.0)
+        self.assertEqual(result.status, "done")
+        self.assertEqual(result.steps, 6)
+        self.assertEqual(executor.calls, ["click", "click", "wait", "click", "wait"])
+
+    def test_repeated_invalid_action_also_stops(self):
+        planner = ScriptedPlanner([{"action": "teleport"}, {"action": "teleport"}])
+        executor = FakeExecutor()
+        result = run_task("task", planner, FakeSampler(), executor=executor, dry_run=False, max_steps=4)
+        self.assertEqual(result.status, "stalled")
+        self.assertEqual(result.steps, 2)
+        self.assertEqual(executor.calls, [])
+        self.assertIn("连续 2 次同类操作失败", result.message)
+        self.assertTrue(result.history[-1]["result"].startswith("REJECTED"))
 
 
 if __name__ == "__main__":

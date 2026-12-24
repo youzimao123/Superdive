@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from superdive.actions import ActionError, find_start_menu_shortcut, normalize_action, scale_point
+from superdive.actions import (
+    ActionError, _post_message_error, find_start_menu_shortcut, normalize_action, scale_point,
+)
 from superdive.capture import Frame
 from superdive.safety import blocked_reason
 
@@ -18,6 +21,41 @@ def make_frame() -> Frame:
 
 
 class ActionTests(unittest.TestCase):
+    def test_virtual_pointer_never_sends_physical_mouse_input(self):
+        from superdive.actions import WindowsExecutor
+        executor = WindowsExecutor.__new__(WindowsExecutor)
+        with patch("superdive.actions._WindowPointer") as target, \
+                patch("superdive.actions._send_inputs") as physical, patch("superdive.actions.time.sleep"):
+            for kind in ("move", "click", "double_click"):
+                executor.execute({"action": kind, "x": 10, "y": 20}, make_frame())
+            executor.execute({"action": "drag", "from_x": 1, "from_y": 2,
+                              "to_x": 3, "to_y": 4}, make_frame())
+            target.return_value.send.assert_called_with(0x0202, 6, 8)
+            executor.execute({"action": "scroll", "amount": -1}, make_frame())
+            target.assert_called_with(100, 200)
+            target.return_value.send.assert_called_with(0x020A, 100, 200, 0xff88 << 16)
+            physical.assert_not_called()
+
+    def test_post_message_failure_names_elevated_target_and_keeps_diagnostics(self):
+        error = _post_message_error(
+            {"title": "Watt Toolkit", "process": "Steam++.exe", "elevated": True}, 5,
+        )
+        self.assertEqual(error.kind, "target_elevated")
+        self.assertIn("管理员权限", str(error))
+        self.assertIn("WinError 5", str(error))
+        self.assertIn("管理员身份启动", error.hint)
+        details = error.details()
+        self.assertEqual(details["kind"], "target_elevated")
+        self.assertEqual(details["winerror"], 5)
+        self.assertEqual(details["target"]["title"], "Watt Toolkit")
+        self.assertIn("hint", details)
+
+        denied = _post_message_error({"title": "Other", "elevated": False}, 5)
+        self.assertEqual(denied.kind, "target_access_denied")
+        rejected = _post_message_error({"title": "Other", "elevated": False}, 1400)
+        self.assertEqual(rejected.kind, "window_rejected")
+        self.assertIn("WinError 1400", str(rejected))
+
     def test_click_is_normalized(self):
         action = normalize_action({"thought": "click", "action": "CLICK", "x": 10, "y": 20.5})
         self.assertEqual(action["action"], "click")

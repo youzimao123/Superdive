@@ -1,4 +1,4 @@
-"""Windows desktop integration: global summon hotkey and notification-area icon."""
+"""Windows desktop integration: single-instance activation and global hotkeys."""
 
 from __future__ import annotations
 
@@ -235,65 +235,3 @@ class HotkeyListener:
                 pass
         if thread is not None:
             thread.join(timeout=1.5)
-
-
-class TrayIcon:
-    """Best-effort notification-area icon backed by pystray."""
-
-    def __init__(
-        self,
-        image: Any,
-        title: str,
-        *,
-        on_open: Callable[[], None],
-        on_summon: Callable[[], None],
-        on_reset_consent: Callable[[], None],
-        on_quit: Callable[[], None],
-        hotkey_label: str | None = None,
-    ) -> None:
-        self.icon: Any = None
-        try:
-            import pystray
-        except Exception:
-            return
-
-        def wrap(callback: Callable[[], None]):
-            def handler(_icon: Any, _item: Any) -> None:
-                try:
-                    callback()
-                except Exception:
-                    pass
-
-            return handler
-
-        summon = "唤起顶部小框" + ("  " + hotkey_label if hotkey_label else "")
-        menu = pystray.Menu(
-            pystray.MenuItem("打开 Superdive 主窗口", wrap(on_open), default=True),
-            pystray.MenuItem(summon, wrap(on_summon)),
-            pystray.Menu.SEPARATOR,
-            pystray.MenuItem("重置控制授权…", wrap(on_reset_consent)),
-            pystray.Menu.SEPARATOR,
-            pystray.MenuItem("退出 Superdive", wrap(on_quit)),
-        )
-        self.icon = pystray.Icon("superdive", image, title, menu)
-
-    @property
-    def available(self) -> bool:
-        return self.icon is not None
-
-    def start(self) -> None:
-        if self.icon is None:
-            return
-        try:
-            self.icon.run_detached()
-        except Exception:
-            self.icon = None
-
-    def stop(self) -> None:
-        icon, self.icon = self.icon, None
-        if icon is None:
-            return
-        try:
-            icon.stop()
-        except Exception:
-            pass

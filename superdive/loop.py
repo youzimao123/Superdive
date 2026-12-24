@@ -6,10 +6,10 @@ import io
 import json
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Callable
 
-from .actions import ActionError, normalize_action
+from .actions import ActionError, normalize_action, scale_point
 from .capture import Frame
 from .safety import blocked_reason
 
@@ -25,6 +25,27 @@ def _action_signature(action: dict[str, Any]) -> str | None:
         return None
     payload = {k: v for k, v in action.items() if k not in ("thought", "summary")}
     return name + ":" + json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+
+
+def _failure_details(exc: Exception) -> dict[str, Any]:
+    if isinstance(exc, ActionError):
+        return exc.details()
+    return {"kind": type(exc).__name__}
+
+
+def _failure_key(exc: Exception) -> str:
+    """Group repeated failures by kind and target, ignoring model commentary."""
+
+    if isinstance(exc, ActionError):
+        target = exc.target or {}
+        anchor = str(target.get("root_hwnd") or target.get("hwnd") or target.get("pid") or "")
+        if exc.kind in (
+            "target_elevated", "target_access_denied", "window_rejected", "window_chrome",
+            "window_not_found", "focus_failed",
+        ):
+            return exc.kind + ":" + anchor
+        return exc.kind + ":" + str(exc)
+    return type(exc).__name__ + ":" + str(exc)
 
 
 def _screens_visually_same(before: Frame, after: Frame) -> bool:
@@ -107,6 +128,7 @@ def run_task(
     repeated_no_change_key: str | None = None
     repeated_no_change_count = 0
     done_guard_used = False
+    failure_state: dict[str, Any] = {"counts": {}, "total": 0}
 
     def elapsed() -> float:
         return time.monotonic() - started
@@ -117,6 +139,23 @@ def run_task(
             "step_seconds": round(time.monotonic() - step_started, 3),
             "planner_timing": getattr(planner, "last_timing", None),
         }
+
+    def record_failure(exc: Exception, step: int) -> LoopResult | None:
+        key = _failure_key(exc)
+        counts = failure_state["counts"]
+        counts[key] = counts.get(key, 0) + 1
+        failure_state["total"] += 1
+        repeated = counts[key]
+        total = failure_state["total"]
+        if repeated < 2 and total < 4:
+            return None
+        if repeated >= 2:
+            summary = "连续 %d 次同类操作失败：%s" % (repeated, exc)
+        else:
+            summary = "连续 %d 次操作失败，最后一次：%s" % (total, exc)
+        hint = _failure_details(exc).get("hint") or ""
+        message = summary + ("。" + hint if hint else "")
+        return LoopResult("stalled", step, message, history, elapsed())
 
     frame: Frame | None = sampler.latest(timeout=6.0)
     if frame is None:
@@ -164,6 +203,7 @@ def run_task(
     if executor is None:
         raise ValueError("executor is required when dry_run=False")
 
+    virtual_cursor = frame.cursor
     for step in range(1, max_steps + 1):
         if stop_event.is_set():
             return LoopResult("stopped", step - 1, "已急停", history, elapsed())
@@ -204,7 +244,7 @@ def run_task(
                     repeated_no_change_key = None
                     repeated_no_change_count = 0
                 previous_action = None
-            frame = next_frame
+            frame = replace(next_frame, cursor=virtual_cursor)
         if elapsed() >= max_seconds:
             return LoopResult("timeout", step - 1, "超过最长运行时间 %.0fs" % max_seconds, history, elapsed())
 
@@ -226,10 +266,15 @@ def run_task(
         try:
             action = normalize_action(raw)
         except ActionError as exc:
+            details = exc.details()
             result = "REJECTED: " + str(exc)
             _notify(on_step, step=step, frame=frame, action_raw=raw, action=None, result=result, error=str(exc),
+                    error_details=details,
                     **timing_fields(model_seconds, step_started))
-            history.append({"action": raw, "result": result})
+            history.append({"action": raw, "result": result, "error_details": details})
+            stalled = record_failure(exc, step)
+            if stalled is not None:
+                return stalled
             continue
 
         if action["action"] == "done":
@@ -266,11 +311,20 @@ def run_task(
 
         try:
             result = executor.execute(action, frame, stop_event)
+            if "x" in action:
+                virtual_cursor = scale_point(action["x"], action["y"], frame)
+            elif action["action"] == "drag":
+                virtual_cursor = scale_point(action["to_x"], action["to_y"], frame)
         except Exception as exc:
+            details = _failure_details(exc)
             result = "ERROR: %s: %s" % (type(exc).__name__, exc)
             _notify(on_step, step=step, frame=frame, action_raw=raw, action=action, result=result, error=str(exc),
+                    error_details=details,
                     **timing_fields(model_seconds, step_started))
-            history.append({"action": action, "result": result})
+            history.append({"action": action, "result": result, "error_details": details})
+            stalled = record_failure(exc, step)
+            if stalled is not None:
+                return stalled
             continue
 
         _notify(on_step, step=step, frame=frame, action_raw=raw, action=action, result=result, error=None,
@@ -279,6 +333,9 @@ def run_task(
         previous_action = action
         last_executed_action = action
         done_guard_used = False
+        if action["action"] not in ("wait", "move"):
+            failure_state["counts"].clear()
+            failure_state["total"] = 0
         if stop_event.is_set():
             return LoopResult("stopped", step, "已急停", history, elapsed())
         if elapsed() >= max_seconds:

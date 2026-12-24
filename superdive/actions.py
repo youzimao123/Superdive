@@ -99,6 +99,33 @@ _PUNCTUATION_VK = {
 class ActionError(ValueError):
     """The planner produced an action that is malformed or not safe to execute."""
 
+    def __init__(
+        self,
+        message: str,
+        *,
+        kind: str = "invalid_action",
+        hint: str = "",
+        target: dict[str, Any] | None = None,
+        winerror: int | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.kind = kind
+        self.hint = hint
+        self.target = dict(target) if target else {}
+        self.winerror = winerror
+
+    def details(self) -> dict[str, Any]:
+        """Structured failure data for logs and UI; the message stays user-readable."""
+
+        result: dict[str, Any] = {"kind": self.kind}
+        if self.hint:
+            result["hint"] = self.hint
+        if self.target:
+            result["target"] = self.target
+        if self.winerror is not None:
+            result["winerror"] = self.winerror
+        return result
+
 
 def _number(payload: dict[str, Any], key: str) -> float:
     value = payload.get(key)
@@ -529,38 +556,209 @@ def _send_inputs(items: list["_INPUT"]) -> None:
         raise OSError("SendInput failed (returned %d of %d); input may be blocked" % (sent, len(items)))
 
 
-def _move_cursor(x: int, y: int) -> None:
-    if not ctypes.windll.user32.SetCursorPos(int(x), int(y)):
-        raise OSError("SetCursorPos failed")
-    time.sleep(0.04)
+def _process_name(pid: int) -> str:
+    """Best-effort executable basename for a target window's process."""
+
+    if not pid:
+        return ""
+    k = ctypes.windll.kernel32
+    k.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    k.OpenProcess.restype = wintypes.HANDLE
+    k.QueryFullProcessImageNameW.argtypes = [
+        wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD),
+    ]
+    k.QueryFullProcessImageNameW.restype = wintypes.BOOL
+    k.CloseHandle.argtypes = [wintypes.HANDLE]
+    handle = k.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not handle:
+        return ""
+    try:
+        size = wintypes.DWORD(520)
+        path = ctypes.create_unicode_buffer(size.value)
+        if k.QueryFullProcessImageNameW(handle, 0, path, ctypes.byref(size)):
+            return Path(path.value).name
+        return ""
+    finally:
+        k.CloseHandle(handle)
+
+
+def _is_process_elevated(pid: int) -> bool | None:
+    """True when the target has an elevated token, False for normal, None if unknown."""
+
+    if not pid:
+        return None
+    k = ctypes.windll.kernel32
+    advapi = ctypes.windll.advapi32
+    k.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    k.OpenProcess.restype = wintypes.HANDLE
+    advapi.OpenProcessToken.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)]
+    advapi.OpenProcessToken.restype = wintypes.BOOL
+    advapi.GetTokenInformation.argtypes = [
+        wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD),
+    ]
+    advapi.GetTokenInformation.restype = wintypes.BOOL
+    k.CloseHandle.argtypes = [wintypes.HANDLE]
+    handle = k.OpenProcess(0x1000, False, pid)
+    if not handle:
+        return None
+    try:
+        token = wintypes.HANDLE()
+        if not advapi.OpenProcessToken(handle, 0x0008, ctypes.byref(token)):  # TOKEN_QUERY
+            return None
+        try:
+            elevated = wintypes.DWORD()
+            size = wintypes.DWORD()
+            if not advapi.GetTokenInformation(
+                token, 20, ctypes.byref(elevated), ctypes.sizeof(elevated), ctypes.byref(size),  # TokenElevation
+            ):
+                return None
+            return bool(elevated.value)
+        finally:
+            k.CloseHandle(token)
+    finally:
+        k.CloseHandle(handle)
+
+
+def _window_details(hwnd: int) -> dict[str, Any]:
+    """Describe the window and its top-level owner for logs and diagnostics."""
+
+    u = ctypes.windll.user32
+    u.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+    u.GetAncestor.restype = wintypes.HWND
+    u.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    u.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    u.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+
+    pid = wintypes.DWORD()
+    u.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    root = int(u.GetAncestor(hwnd, 2) or hwnd)  # GA_ROOT
+    title_buffer = ctypes.create_unicode_buffer(256)
+    class_buffer = ctypes.create_unicode_buffer(128)
+    if not u.GetWindowTextW(root, title_buffer, len(title_buffer)) or not title_buffer.value.strip():
+        u.GetWindowTextW(hwnd, title_buffer, len(title_buffer))
+    u.GetClassNameW(root, class_buffer, len(class_buffer))
+    return {
+        "hwnd": int(hwnd),
+        "root_hwnd": root,
+        "pid": int(pid.value),
+        "title": title_buffer.value.strip(),
+        "class": class_buffer.value,
+        "process": _process_name(int(pid.value)),
+    }
+
+
+def _post_message_error(target: dict[str, Any], winerror: int | None) -> ActionError:
+    """Turn a failed PostMessage into a specific, user-actionable error."""
+
+    label = target.get("title") or target.get("process") or target.get("class") or "目标窗口"
+    err = "（WinError %s）" % winerror if winerror is not None else ""
+    if target.get("elevated") is True:
+        return ActionError(
+            "无法操作“%s”：它正在以管理员权限运行%s" % (label, err),
+            kind="target_elevated",
+            hint="请以管理员身份启动 Superdive 后重试，或关闭这个程序的加速/提权进程；不要反复重试。",
+            target=target,
+            winerror=winerror,
+        )
+    if winerror == 5:
+        return ActionError(
+            "没有权限向“%s”发送鼠标消息%s" % (label, err),
+            kind="target_access_denied",
+            hint="目标窗口可能需要更高权限；请确认它是否以管理员身份运行，并以相同权限启动 Superdive。",
+            target=target,
+            winerror=winerror,
+        )
+    return ActionError(
+        "“%s”拒绝了虚拟鼠标消息%s" % (label, err),
+        kind="window_rejected",
+        hint="该窗口可能不接受这类鼠标消息；请换个内部控件或改用其它应用。",
+        target=target,
+        winerror=winerror,
+    )
+
+
+class _WindowPointer:
+    """Send client-area mouse messages without repositioning the system pointer."""
+
+    def __init__(self, x: int, y: int, *, activate: bool = False):
+        u = ctypes.WinDLL("user32", use_last_error=True)
+        u.WindowFromPoint.argtypes = [wintypes.POINT]
+        u.WindowFromPoint.restype = wintypes.HWND
+        u.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+        u.GetAncestor.restype = wintypes.HWND
+        u.ScreenToClient.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.POINT)]
+        u.GetClientRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+        u.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+        u.PostMessageW.restype = wintypes.BOOL
+        u.SetForegroundWindow.argtypes = [wintypes.HWND]
+        self.u = u
+        self.hwnd = int(u.WindowFromPoint(wintypes.POINT(x, y)) or 0)
+        if not self.hwnd:
+            raise ActionError("没有找到目标窗口", kind="window_not_found")
+        self.target = _window_details(self.hwnd)
+        self.target["elevated"] = _is_process_elevated(self.target["pid"])
+        point = self.client(x, y)
+        bounds = wintypes.RECT()
+        if not u.GetClientRect(self.hwnd, ctypes.byref(bounds)) or not (
+                0 <= point.x < bounds.right and 0 <= point.y < bounds.bottom):
+            raise ActionError(
+                "虚拟鼠标不支持系统标题栏和窗口边框",
+                kind="window_chrome",
+                hint="这个位置属于标题栏、边框或滚动条；请点击窗口内部的内容区域。",
+                target=self.target,
+            )
+        if activate:
+            root = u.GetAncestor(self.hwnd, 2)  # GA_ROOT
+            u.GetForegroundWindow.restype = wintypes.HWND
+            if root and u.GetForegroundWindow() != root:
+                ctypes.set_last_error(0)
+                if not u.SetForegroundWindow(root):
+                    winerror = int(ctypes.get_last_error()) or None
+                    raise ActionError(
+                        "无法激活目标窗口，已取消点击%s" % ("（WinError %s）" % winerror if winerror else ""),
+                        kind="focus_failed",
+                        hint="目标窗口没有拿到前台焦点；请先手动点到该窗口，再重试。",
+                        target=self.target,
+                        winerror=winerror,
+                    )
+
+    def client(self, x, y):
+        pt = wintypes.POINT(x, y)
+        if not self.u.ScreenToClient(self.hwnd, ctypes.byref(pt)):
+            raise ActionError("无法换算窗口坐标")
+        return pt
+
+    def send(self, msg, x, y, flags=0):
+        if msg != 0x020A:  # WM_MOUSEWHEEL uses screen coordinates
+            pt = self.client(x, y)
+            x, y = pt.x, pt.y
+        packed = (x & 0xffff) | ((y & 0xffff) << 16)
+        ctypes.set_last_error(0)
+        if not self.u.PostMessageW(self.hwnd, msg, flags, packed):
+            raise _post_message_error(self.target, int(ctypes.get_last_error()) or None)
 
 
 def _click(x: int, y: int, count: int = 1) -> None:
-    _move_cursor(x, y)
-    for _ in range(count):
-        _send_inputs([_mouse_input(_MOUSEEVENTF_LEFTDOWN)])
+    target = _WindowPointer(x, y, activate=True)
+    target.send(0x0200, x, y)
+    for i in range(count):
+        target.send(0x0203 if i else 0x0201, x, y, 1)
         time.sleep(0.035)
-        _send_inputs([_mouse_input(_MOUSEEVENTF_LEFTUP)])
+        target.send(0x0202, x, y)
         if count > 1:
             time.sleep(0.07)
 
 
 def _drag(x1: int, y1: int, x2: int, y2: int) -> None:
-    _move_cursor(x1, y1)
-    _send_inputs([_mouse_input(_MOUSEEVENTF_LEFTDOWN)])
+    target = _WindowPointer(x1, y1, activate=True)
+    target.send(0x0200, x1, y1)
+    target.send(0x0201, x1, y1, 1)
     try:
-        steps = 14
-        for i in range(1, steps + 1):
-            t = i / steps
-            ctypes.windll.user32.SetCursorPos(int(round(x1 + (x2 - x1) * t)), int(round(y1 + (y2 - y1) * t)))
+        for i in range(1, 15):
+            target.send(0x0200, round(x1 + (x2-x1)*i/14), round(y1 + (y2-y1)*i/14), 1)
             time.sleep(0.015)
     finally:
-        _send_inputs([_mouse_input(_MOUSEEVENTF_LEFTUP)])
-
-
-def _scroll(amount: int) -> None:
-    delta = int(amount) * 120
-    _send_inputs([_mouse_input(_MOUSEEVENTF_WHEEL, mouse_data=delta)])
+        target.send(0x0202, x2, y2)
 
 
 def _key_down(vk: int) -> None:
@@ -633,7 +831,7 @@ class WindowsExecutor:
             return "clicked screen (%d, %d)%s" % (x, y, " twice" if name == "double_click" else "")
         if name == "move":
             x, y = scale_point(action["x"], action["y"], frame)
-            _move_cursor(x, y)
+            _WindowPointer(x, y).send(0x0200, x, y)
             return "moved pointer to screen (%d, %d)" % (x, y)
         if name == "drag":
             x1, y1 = scale_point(action["from_x"], action["from_y"], frame)
@@ -667,8 +865,9 @@ class WindowsExecutor:
         if name == "scroll":
             if "x" in action and "y" in action:
                 x, y = scale_point(action["x"], action["y"], frame)
-                _move_cursor(x, y)
-            _scroll(action["amount"])
+            else:
+                x, y = frame.cursor
+            _WindowPointer(x, y).send(0x020A, x, y, ((action["amount"] * 120) & 0xffff) << 16)
             return "scrolled %s %d notch(es)" % ("up" if action["amount"] > 0 else "down", abs(action["amount"]))
         if name == "wait":
             interrupted = _sleep_interruptible(action["seconds"], stop_event)

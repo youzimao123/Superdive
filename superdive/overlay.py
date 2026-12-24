@@ -1,35 +1,14 @@
-"""A click-through Skydive-style observation border and an agent-owned cursor.
-
-The overlay is visible on the desktop but excluded from Superdive's own screen
-captures (WDA_EXCLUDEFROMCAPTURE), so the planner never sees our annotation
-layer. If the OS/driver ignores capture exclusion the overlay still works; it
-is just visible in screenshots.
-"""
+"""Click-through, capture-excluded Windows overlay. All inputs use physical pixels."""
 
 from __future__ import annotations
 
 import ctypes
 import os
-import tkinter as tk
 from ctypes import wintypes
-from tkinter import font as tkfont
 
-INK = "#0B1220"
-
-
-def _top_level_hwnd(window: tk.Wm) -> int:
-    """Return the outermost Win32 ancestor of a Tk window handle."""
-
-    hwnd = int(window.winfo_id())
-    user32 = ctypes.windll.user32
-    user32.GetParent.restype = wintypes.HWND
-    user32.GetParent.argtypes = [wintypes.HWND]
-    for _ in range(6):
-        parent = user32.GetParent(hwnd)
-        if not parent:
-            break
-        hwnd = int(parent)
-    return hwnd
+from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, QVariantAnimation, QEasingCurve
+from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen
+from PySide6.QtWidgets import QApplication, QWidget
 
 
 if os.name == "nt":
@@ -49,10 +28,6 @@ if os.name == "nt":
     _user32.GetWindowRect.restype = wintypes.BOOL
     _user32.SetWindowDisplayAffinity.argtypes = [wintypes.HWND, wintypes.DWORD]
     _user32.SetWindowDisplayAffinity.restype = wintypes.BOOL
-    _user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
-    _user32.GetWindowLongW.restype = ctypes.c_long
-    _user32.SetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_long]
-    _user32.SetWindowLongW.restype = ctypes.c_long
     _dwmapi.DwmGetWindowAttribute.argtypes = [wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD]
     _dwmapi.DwmGetWindowAttribute.restype = ctypes.c_long
 
@@ -87,209 +62,106 @@ def external_foreground_rect(width: int, height: int, own_pid: int | None = None
     return (x1, y1, x2, y2)
 
 
-class ObservationOverlay:
-    """Topmost transparent canvas: observation border + the agent's own cursor."""
+def draw_pointer(painter: QPainter, tip: QPointF) -> None:
+    """Rounded black pointer with a white keyline and a soft drop shadow."""
+    painter.save()
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    painter.translate(tip)
+    path = QPainterPath()
+    path.moveTo(0.1, 3.1)
+    path.cubicTo(-0.5, 0.8, 0.9, -0.5, 3.1, 0.1)
+    path.lineTo(20.1, 5.1)
+    path.cubicTo(23.6, 6.1, 23.7, 9.8, 20.4, 11.2)
+    path.lineTo(15.6, 13.1)
+    path.quadTo(13.8, 13.8, 13.1, 15.6)
+    path.lineTo(11.2, 20.4)
+    path.cubicTo(9.8, 23.7, 6.1, 23.6, 5.1, 20.1)
+    path.closeSubpath()
+    painter.setBrush(Qt.BrushStyle.NoBrush)
+    for width, opacity in ((8, 10), (6, 16), (4, 35)):
+        painter.setPen(QPen(QColor(0, 0, 0, opacity), width))
+        painter.drawPath(path.translated(0, 1.3))
+    painter.setPen(QPen(QColor("#FFFFFF"), 1.45))
+    painter.setBrush(QColor("#08080A"))
+    painter.drawPath(path)
+    painter.restore()
 
-    TRANSPARENT_KEY = "#010203"
 
-    def __init__(self, root: tk.Tk, family: str) -> None:
-        self.root = root
-        self.width = int(root.winfo_screenwidth())
-        self.height = int(root.winfo_screenheight())
-        self._last_rect: tuple[int, int, int, int] | None = None
-        self._drawn_rect: tuple[int, int, int, int] | None = None
-        self._visible = False
-        self._transparent = False
-        self._capture_excluded = False
-        self._cursor: tuple[int, int] | None = None
-        self._closed = False
+class ObservationOverlay(QWidget):
+    """The window border and the agent pointer never take focus or accept clicks."""
 
-        self.win = tk.Toplevel(root)
-        self.win.withdraw()
-        self.win.overrideredirect(True)
-        self.win.attributes("-topmost", True)
-        self.win.geometry("%dx%d+0+0" % (self.width, self.height))
-        try:
-            self.win.configure(bg=self.TRANSPARENT_KEY)
-            self.win.attributes("-transparentcolor", self.TRANSPARENT_KEY)
-            self._transparent = True
-        except tk.TclError:
-            # Without click-through support an opaque full-screen overlay would block input.
-            self.win.destroy()
-            self.win = None  # type: ignore[assignment]
-            self.canvas = None  # type: ignore[assignment]
+    def __init__(self):
+        super().__init__(None, Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint
+                         | Qt.WindowType.WindowStaysOnTopHint | Qt.WindowType.WindowDoesNotAcceptFocus
+                         | Qt.WindowType.WindowTransparentForInput | Qt.WindowType.NoDropShadowWindowHint)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+        self.setGeometry(QApplication.primaryScreen().geometry())
+        self.border: QRectF | None = None
+        self.point: QPointF | None = None
+        self.capture_excluded = False
+        self._timer = QTimer(self, interval=170)
+        self._timer.timeout.connect(self._poll)
+        self._motion = QVariantAnimation(self)
+        self._motion.setDuration(170)
+        self._motion.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._motion.valueChanged.connect(self._place)
+
+    def _poll(self):
+        dpr = self.devicePixelRatioF()
+        raw = external_foreground_rect(round(self.width() * dpr), round(self.height() * dpr))
+        if raw:
+            x1, y1, x2, y2 = raw
+            rect = QRectF(x1/dpr, y1/dpr, (x2-x1)/dpr, (y2-y1)/dpr)
+            if rect != self.border:
+                self.border = rect
+                self.update()
+
+    def show_for_session(self):
+        self.setGeometry(QApplication.primaryScreen().geometry())
+        self.show()
+        if os.name == "nt":
+            self.capture_excluded = bool(_user32.SetWindowDisplayAffinity(int(self.winId()), 0x11))
+        self._poll()
+        self._timer.start()
+
+    def hide_for_session(self):
+        self._timer.stop()
+        self._motion.stop()
+        self.hide()
+        self.point = None
+        self.border = None
+
+    def show_agent_cursor(self, screen_x: int, screen_y: int):
+        if not self.isVisible():
             return
-        self.canvas = tk.Canvas(
-            self.win, width=self.width, height=self.height, bg=self.TRANSPARENT_KEY,
-            highlightthickness=0, bd=0,
-        )
-        self.canvas.pack(fill="both", expand=True)
-        self._label_font = tkfont.Font(family=family, size=-12, weight="bold")
-        self._label_text = "SUPERDIVE  ·  正在观察"
-        self.win.update_idletasks()
-        self._make_click_through()
-        self.set_capturable(False)
-        self.root.after(160, self._poll_foreground)
-
-    # ----------------------------------------------------------- capture mode
-    def _make_click_through(self) -> None:
-        """Never intercept pointer input or take foreground focus (WS_EX_TRANSPARENT/NOACTIVATE)."""
-
-        if self.win is None or os.name != "nt":
+        dpr = self.devicePixelRatioF()
+        target = QPointF(min(self.width()-1, max(0, screen_x / dpr)),
+                         min(self.height()-1, max(0, screen_y / dpr)))
+        self._motion.stop()
+        if self.point is None or self.point == target or not QApplication.isEffectEnabled(Qt.UIEffect.UI_AnimateMenu):
+            self._place(target)
             return
-        try:
-            hwnd = _top_level_hwnd(self.win)
-            gwl_exstyle = -20
-            style = int(_user32.GetWindowLongW(hwnd, gwl_exstyle))
-            style |= 0x00000020  # WS_EX_TRANSPARENT
-            style |= 0x00080000  # WS_EX_LAYERED
-            style |= 0x00000080  # WS_EX_TOOLWINDOW
-            style |= 0x08000000  # WS_EX_NOACTIVATE
-            _user32.SetWindowLongW(hwnd, gwl_exstyle, style)
-        except Exception:
-            pass
+        self._motion.setStartValue(self.point)
+        self._motion.setEndValue(target)
+        self._motion.start()
 
-    def _set_affinity(self, enabled: bool) -> None:
-        if self.win is None or os.name != "nt":
-            return
-        try:
-            hwnd = _top_level_hwnd(self.win)
-            ok = bool(_user32.SetWindowDisplayAffinity(hwnd, 0x11 if enabled else 0))  # WDA_EXCLUDEFROMCAPTURE
-            self._capture_excluded = bool(enabled and ok)
-        except Exception:
-            self._capture_excluded = False
+    def _place(self, point):
+        for pos in (self.point, point):
+            if pos is not None:
+                self.update(QRectF(pos.x()-6, pos.y()-6, 38, 38).toAlignedRect())
+        self.point = point
 
-    def set_capturable(self, capturable: bool) -> None:
-        """Test helper: lift capture exclusion so a screenshot can include the overlay."""
-        self._set_affinity(not capturable)
-
-    @property
-    def available(self) -> bool:
-        return self.win is not None and self._transparent
-
-    # ----------------------------------------------------------- foreground
-    def _poll_foreground(self) -> None:
-        if self._closed:
-            return
-        try:
-            rect = external_foreground_rect(self.width, self.height)
-            if rect is not None and rect != self._last_rect:
-                self._last_rect = rect
-                if self._visible:
-                    self._draw_border(force=True)
-            self.root.after(170, self._poll_foreground)
-        except tk.TclError:
-            pass
-        except Exception:
-            try:
-                self.root.after(400, self._poll_foreground)
-            except tk.TclError:
-                pass
-
-    def show_for_session(self) -> None:
-        if not self.available or self._closed:
-            return
-        rect = external_foreground_rect(self.width, self.height)
-        if rect is not None:
-            self._last_rect = rect
-        self._visible = True
-        self._drawn_rect = None
-        try:
-            self.win.deiconify()
-            self.win.attributes("-topmost", True)
-            self.win.lift()
-            self._draw_border(force=True)
-        except tk.TclError:
-            pass
-
-    def hide_for_session(self) -> None:
-        self._visible = False
-        self._cursor = None
-        self._drawn_rect = None
-        if not self.available or self._closed:
-            return
-        try:
-            self.canvas.delete("all")
-            self.win.withdraw()
-        except tk.TclError:
-            pass
-
-    def raise_overlay(self) -> None:
-        """Re-assert topmost stacking before a session (the top bar is lifted by its owner)."""
-        if self._visible and self.available:
-            try:
-                self.win.lift()
-            except tk.TclError:
-                pass
-
-    # --------------------------------------------------------------- drawing
-    def _draw_border(self, force: bool = False) -> None:
-        if not self._visible or not self.available:
-            return
-        rect = self._last_rect or (10, 70, self.width - 10, self.height - 10)
-        if not force and rect == self._drawn_rect:
-            return
-        self._drawn_rect = rect
-        c = self.canvas
-        try:
-            c.delete("obs")
-            x1, y1, x2, y2 = rect
-            pad = 5
-            left, top = max(2, x1 - pad), max(2, y1 - pad)
-            right, bottom = min(self.width - 2, x2 + pad), min(self.height - 2, y2 + pad)
-            c.create_rectangle(left - 2, top - 2, right + 2, bottom + 2, outline="#1E40AF", width=3, tags="obs")
-            c.create_rectangle(left, top, right, bottom, outline="#60A5FA", width=2, tags="obs")
-            # Tiny corner ticks make the frame read as an active observation window.
-            tick = 22
-            for (ax, ay, bx, by) in (
-                (left, top, left + tick, top), (left, top, left, top + tick),
-                (right, top, right - tick, top), (right, top, right, top + tick),
-                (left, bottom, left + tick, bottom), (left, bottom, left, bottom - tick),
-                (right, bottom, right - tick, bottom), (right, bottom, right, bottom - tick),
-            ):
-                c.create_line(ax, ay, bx, by, fill="#E0F2FE", width=3, tags="obs")
-            text_w = self._label_font.measure(self._label_text) + 22
-            text_x = min(max(left + 10, 12), max(12, right - text_w - 8))
-            text_y = top + 9 if top < 40 else top - 31
-            text_y = max(6, text_y)
-            c.create_rectangle(text_x, text_y, text_x + text_w, text_y + 24, fill=INK, outline="#3B82F6", tags="obs")
-            c.create_oval(text_x + 8, text_y + 9, text_x + 14, text_y + 15, fill="#22C55E", outline="", tags="obs")
-            c.create_text(text_x + 20, text_y + 12, text=self._label_text, anchor="w", fill="#E0F2FE",
-                          font=self._label_font, tags="obs")
-            if self._cursor is not None:
-                self._draw_cursor()
-        except tk.TclError:
-            pass
-
-    def _draw_cursor(self) -> None:
-        if self._cursor is None or not self._visible or not self.available:
-            return
-        c = self.canvas
-        x, y = self._cursor
-        try:
-            c.delete("agent")
-            outline = [(0, 0), (0, 27), (7, 21), (12, 33), (17, 31), (12, 19), (22, 19)]
-            polygon = [(x + px, y + py) for px, py in outline]
-            # Soft target ring plus an outlined arrow that stays legible on any app.
-            c.create_oval(x - 20, y - 20, x + 20, y + 20, outline="#38BDF8", width=2, tags="agent")
-            c.create_oval(x - 27, y - 27, x + 27, y + 27, outline="#1D4ED8", width=1, tags="agent")
-            c.create_polygon(polygon, fill=INK, outline="#0F172A", width=5, tags="agent")
-            c.create_polygon(polygon, fill="#38BDF8", outline="#FFFFFF", width=2, tags="agent")
-        except tk.TclError:
-            pass
-
-    def show_agent_cursor(self, screen_x: int, screen_y: int) -> None:
-        """Place the visual agent cursor at a primary-screen pixel (clipped to bounds)."""
-
-        if not self._visible or not self.available:
-            return
-        self._cursor = (max(0, min(self.width - 1, int(screen_x))), max(0, min(self.height - 1, int(screen_y))))
-        self._draw_cursor()
-
-    def destroy(self) -> None:
-        self._closed = True
-        if self.win is not None:
-            try:
-                self.win.destroy()
-            except tk.TclError:
-                pass
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        limit = QRectF(self.rect()).adjusted(2, 2, -2, -2)
+        rect = self.border.adjusted(-3, -3, 3, 3).intersected(limit) if self.border else limit
+        if not event.rect().isEmpty() and not rect.adjusted(6, 6, -6, -6).contains(QRectF(event.rect())):
+            for width, color in ((7, QColor(41, 140, 255, 41)), (2.2, QColor(33, 128, 255, 230)),
+                                 (.75, QColor(162, 226, 255))):
+                p.setPen(QPen(color, width))
+                p.drawRoundedRect(rect, 11, 11)
+        if self.point is not None:
+            draw_pointer(p, self.point)

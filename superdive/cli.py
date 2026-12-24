@@ -220,6 +220,13 @@ def main(argv: list[str] | None = None) -> int:
     run_dir = Path(args.runs_dir) / time.strftime("%Y%m%d-%H%M%S")
     run_dir.mkdir(parents=True, exist_ok=True)
     log_path = run_dir / "steps.jsonl"
+    try:
+        (run_dir / "run.json").write_text(json.dumps({
+            "task": args.task, "model": planner.name, "preview": not args.live,
+            "started_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "app_version": __version__,
+        }, ensure_ascii=False, indent=2), encoding="utf-8")
+    except OSError:
+        pass
 
     def on_step(event: dict[str, Any]) -> None:
         frame = event["frame"]
@@ -234,6 +241,7 @@ def main(argv: list[str] | None = None) -> int:
             "action_raw": event.get("action_raw"),
             "result": event.get("result", ""),
             "error": event.get("error"),
+            "error_details": event.get("error_details"),
         }
         with log_path.open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(record, ensure_ascii=False) + "\n")
@@ -255,6 +263,9 @@ def main(argv: list[str] | None = None) -> int:
         print("     动作：%s" % _fmt_action(event.get("action"), event.get("action_raw")))
         if error and event.get("action_raw") is not None:
             print("     错误：%s" % error)
+            hint = (event.get("error_details") or {}).get("hint") if isinstance(event.get("error_details"), dict) else ""
+            if hint:
+                print("     建议：%s" % hint)
         print("     结果：%s" % event.get("result", ""))
 
     sampler = ScreenSampler(fps=args.fps, max_width=args.max_width, jpeg_quality=args.jpeg_quality)
@@ -307,6 +318,10 @@ def main(argv: list[str] | None = None) -> int:
         return _finish(1, interactive)
     if result.status == "max_steps":
         print("达到最大步数停止（%d 步）。" % result.steps)
+        print("日志：%s" % log_path.resolve())
+        return _finish(1, interactive)
+    if result.status == "stalled":
+        print("已停止：%s" % result.message)
         print("日志：%s" % log_path.resolve())
         return _finish(1, interactive)
     print("出错：%s" % result.message)
