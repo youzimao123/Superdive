@@ -17,10 +17,12 @@ from typing import Any
 from PIL import Image, ImageDraw, ImageFilter, ImageOps, ImageTk
 
 from . import __version__
-from .actions import WindowsExecutor
+from .actions import ActionError, WindowsExecutor, scale_point
 from .capture import ScreenSampler, enable_dpi_awareness
 from .config import load_dotenv, update_dotenv
+from .desktop import HotkeyListener, TrayIcon
 from .loop import LoopResult, run_task
+from .overlay import ObservationOverlay
 from .planner import MockPlanner, OpenAICompatiblePlanner
 from .safety import KillSwitch
 
@@ -122,7 +124,7 @@ class SuperdiveApp:
         self.family = self._pick_font()
 
         self.planner_mode = tk.StringVar(value=self._default_planner())
-        self.preview_only = tk.BooleanVar(value=True)
+        self.preview_only = tk.BooleanVar(value=False)
         self.run_button_text = tk.StringVar(value="开始预览（只看不动）")
         self.model_title = tk.StringVar(value="")
         self.model_sub = tk.StringVar(value="")
@@ -137,6 +139,11 @@ class SuperdiveApp:
         self.sampler: ScreenSampler | None = None
         self._pending_after: str | None = None
         self.topbar: TopBar | None = None
+        self.overlay: ObservationOverlay | None = None
+        self.hotkey: HotkeyListener | None = None
+        self.tray: TrayIcon | None = None
+        self.consent_path = self.app_dir / "consent.json"
+        self.control_consent = self._load_control_consent()
         self._main_was_visible = True
         self._last_step_summary = ""
         self._last_task = ""
@@ -149,6 +156,18 @@ class SuperdiveApp:
         self._on_mode_toggle()
         self.topbar = TopBar(self)
         self.topbar.refresh_mode()
+        self.overlay = ObservationOverlay(self.root, self.family)
+        self.hotkey = HotkeyListener(lambda: self._q.put(("hotkey", None)))
+        self.hotkey.start()
+        self.tray = TrayIcon(
+            _make_icon(64), "Superdive — Skydive 风格桌面助手",
+            on_open=lambda: self._q.put(("tray", "open")),
+            on_summon=lambda: self._q.put(("tray", "summon")),
+            on_reset_consent=lambda: self._q.put(("tray", "reset_consent")),
+            on_quit=lambda: self._q.put(("tray", "quit")),
+            hotkey_label=self.hotkey.label,
+        )
+        self.tray.start()
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         self.root.after(80, self._poll_events)
 
@@ -193,10 +212,10 @@ class SuperdiveApp:
         hero.grid(row=0, column=0, sticky="nsew")
         self._hero_photo = ImageTk.PhotoImage(_make_hero(430, 840))
         hero.create_image(0, 0, anchor="nw", image=self._hero_photo)
-        hero.create_text(36, 42, text="●  SUPERDIVE  /  MVP 0.1", anchor="nw", fill="#BAE6FD", font=self._f(12, "bold"))
+        hero.create_text(36, 42, text="●  SUPERDIVE  /  M1 SHELL", anchor="nw", fill="#BAE6FD", font=self._f(12, "bold"))
         hero.create_text(36, 558, text="看见屏幕，", anchor="nw", fill="#FFFFFF", font=self._f(38, "bold"))
         hero.create_text(36, 624, text="替你动手。", anchor="nw", fill="#FFFFFF", font=self._f(38, "bold"))
-        hero.create_text(36, 752, text="Windows · 2 fps 看屏 · 先预览，再执行", anchor="nw",
+        hero.create_text(36, 752, text="Windows · 2 fps 看屏 · 授权一次，直接动手", anchor="nw",
                          fill="#E0F2FE", font=self._f(12))
         hero.create_text(36, 806, text="SUPERDIVE  /  DESKTOP AGENT", anchor="sw", fill="#7DD3FC",
                          font=self._f(10, "bold"))
@@ -206,7 +225,7 @@ class SuperdiveApp:
 
         tk.Label(right, text="今天想让它替你做什么？", bg=BG, fg=TEXT, font=self._f(26, "bold"),
                  anchor="w").pack(fill="x")
-        tk.Label(right, text="告诉 Superdive 你的任务。默认只预览下一步；确认模型靠谱后，再放开让它操作。",
+        tk.Label(right, text="告诉 Superdive 你的任务。一次性授权后会直接动手；想先看建议，可勾选「只预览，不操作」。",
                  bg=BG, fg=MUTED, font=self._f(13), anchor="w").pack(fill="x", pady=(4, 0))
 
         # Model status card.
@@ -278,7 +297,7 @@ class SuperdiveApp:
                                 highlightthickness=0, font=self._f(12), padx=14, pady=10, spacing1=2, spacing3=2)
         self.log_text.pack(fill="both", expand=True)
         self.log_text.configure(state="disabled")
-        self._append_output("就绪。输入任务后点上面的按钮。\n")
+        self._append_output("就绪。输入任务后按回车或点「开始执行」。\n")
 
         tk.Label(right, textvariable=self.footer_text, bg=BG, fg="#94A3B8", font=self._f(10), anchor="w").pack(
             fill="x", pady=(8, 0))
@@ -337,8 +356,8 @@ class SuperdiveApp:
             if not self.session_active:
                 self.run_button.configure(bg=PRIMARY, activebackground=PRIMARY_DARK)
         else:
-            self.run_button_text.set("允许操作并开始")
-            self.mode_desc.config(text="未勾选：开始后 Superdive 会真的移动鼠标、敲键盘。开始前会再确认；连按两次 Esc 可急停。")
+            self.run_button_text.set("开始执行")
+            self.mode_desc.config(text="未勾选：一次性授权后，Superdive 会直接看屏并操作鼠标键盘。运行中连按两次 Esc 急停；可在「⋯」菜单重置授权。")
             if not self.session_active:
                 self.run_button.configure(bg=RED, activebackground="#B91C1C")
         if self.topbar is not None:
@@ -353,6 +372,111 @@ class SuperdiveApp:
         if self.session_active:
             return
         self.run_button.configure(bg=PRIMARY if self.preview_only.get() else RED)
+
+    # -------------------------------------------------------- one-time consent
+    def _load_control_consent(self) -> bool:
+        try:
+            data = json.loads(self.consent_path.read_text(encoding="utf-8"))
+            return bool(data.get("control_consent"))
+        except Exception:
+            return False
+
+    def _save_control_consent(self) -> None:
+        try:
+            self.consent_path.write_text(
+                json.dumps({
+                    "control_consent": True,
+                    "accepted_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+                    "app_version": __version__,
+                }, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+        except OSError:
+            pass
+
+    def _ensure_control_consent(self, parent: tk.Misc | None = None) -> bool:
+        """Show the one-time Skydive-style control permission dialog if needed."""
+
+        if self.control_consent:
+            return True
+        answer = {"ok": False}
+        dlg = tk.Toplevel(self.root)
+        dlg.withdraw()
+        dlg.title("允许 Superdive 控制这台电脑？")
+        dlg.configure(bg="#0B1220")
+        dlg.resizable(False, False)
+        dlg.transient(parent or self.root)
+        dlg.attributes("-topmost", True)
+        w, h = 620, 490
+        screen_w, screen_h = dlg.winfo_screenwidth(), dlg.winfo_screenheight()
+        dlg.geometry("%dx%d+%d+%d" % (w, h, max(0, (screen_w - w) // 2), max(0, (screen_h - h) // 2 - 30)))
+        body = tk.Frame(dlg, bg="#0B1220")
+        body.pack(fill="both", expand=True, padx=30, pady=(24, 20))
+        header = tk.Frame(body, bg="#0B1220")
+        header.pack(fill="x")
+        icon = ImageTk.PhotoImage(_make_icon(44))
+        dlg._icon = icon  # type: ignore[attr-defined]
+        tk.Label(header, image=icon, bg="#0B1220").pack(side="left", padx=(0, 12))
+        tk.Label(header, text="让 Superdive 看屏并动手？", bg="#0B1220", fg="#F8FAFC",
+                 font=self._f(20, "bold")).pack(side="left")
+        tk.Label(body, text="这是一次性授权，之后开始执行时不会再逐次询问。",
+                 bg="#0B1220", fg="#94A3B8", font=self._f(12), anchor="w").pack(fill="x", pady=(8, 16))
+        bullets = (
+            ("看屏", "读取主屏幕截图（最多 1920 宽，2 fps，只把最新一帧留在内存）。"),
+            ("动手", "移动并点击鼠标、打字、按快捷键、从开始菜单启动应用。"),
+            ("外发", "任务文本和屏幕截图会发给你配置的模型服务商；运行日志写在本机 runs/。"),
+            ("停止", "随时可点红色「停止」或连按两次 Esc；单次默认最多 60 步 / 15 分钟。"),
+        )
+        for title, desc in bullets:
+            row = tk.Frame(body, bg="#0B1220")
+            row.pack(fill="x", pady=5)
+            tk.Label(row, text=title, bg="#0B1220", fg="#93C5FD", font=self._f(12, "bold"),
+                     width=5, anchor="w").pack(side="left")
+            tk.Label(row, text=desc, bg="#0B1220", fg="#CBD5E1", font=self._f(12), anchor="w",
+                     justify="left", wraplength=470).pack(side="left", fill="x", expand=True)
+        tk.Label(body, text="不要让它操作付款、密码、删除、私信等敏感内容。\n"
+                            "可以随时从托盘或顶部小框的「⋯」菜单重置这次授权。",
+                 bg="#0B1220", fg="#FCA5A5", font=self._f(11), anchor="w", justify="left",
+                 wraplength=550).pack(fill="x", pady=(14, 0))
+        buttons = tk.Frame(body, bg="#0B1220")
+        buttons.pack(fill="x", side="bottom", pady=(16, 0))
+
+        def accept(_event=None) -> None:
+            answer["ok"] = True
+            dlg.destroy()
+
+        tk.Button(buttons, text="暂不授权", command=dlg.destroy, bg="#1E293B", fg="#E2E8F0",
+                  activebackground="#334155", activeforeground="#FFFFFF", relief="flat", bd=0,
+                  padx=18, pady=8, cursor="hand2", font=self._f(12)).pack(side="right")
+        tk.Button(buttons, text="允许并动手", command=accept, bg=PRIMARY, fg="#FFFFFF",
+                  activebackground=PRIMARY_DARK, activeforeground="#FFFFFF", relief="flat", bd=0,
+                  padx=22, pady=8, cursor="hand2", font=self._f(12, "bold")).pack(side="right", padx=(0, 10))
+        dlg.bind("<Escape>", lambda _e: dlg.destroy())
+        dlg.protocol("WM_DELETE_WINDOW", dlg.destroy)
+        dlg.deiconify()
+        dlg.lift()
+        dlg.grab_set()
+        dlg.wait_window()
+        if answer["ok"]:
+            self.control_consent = True
+            self._save_control_consent()
+            return True
+        return False
+
+    def reset_control_consent(self) -> None:
+        self.control_consent = False
+        try:
+            self.consent_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        if self.session_active and self.stop_event is not None:
+            self.stop_event.set()
+        parent = self.topbar.win if self.topbar is not None else self.root
+        messagebox.showinfo(
+            "控制授权已重置",
+            "已撤回控制授权。正在运行的任务会尽快停止；\n下次开始真实执行时会再次请求授权。",
+            parent=parent,
+        )
 
     # -------------------------------------------------------------- settings
     def open_settings(self) -> None:
@@ -475,18 +599,8 @@ class SuperdiveApp:
         planner = self._make_planner(parent)
         if planner is None:
             return False
-        if not preview:
-            ok = messagebox.askyesno(
-                "确认真实操作",
-                "接下来 Superdive 会真的移动鼠标并敲键盘，可能点错任何东西。\n\n"
-                "• 运行期间请留在电脑前看着它。\n"
-                "• 连按两次 Esc 可以急停。\n"
-                "• 不要用它操作付款、密码、删除、私信等敏感内容。\n\n"
-                "确定要放开操作吗？",
-                icon="warning", parent=parent,
-            )
-            if not ok:
-                return False
+        if not preview and not self._ensure_control_consent(parent):
+            return False
         self._start_session(task, planner, preview)
         return True
 
@@ -538,9 +652,14 @@ class SuperdiveApp:
             self.stop_event = self.kill_switch.stop_event
         if self.topbar is not None:
             self.topbar.begin_run(planner.name, preview)
+        if self.overlay is not None:
+            self.overlay.show_for_session()
+            self.overlay.raise_overlay()
+            if self.topbar is not None:
+                self.topbar.win.lift()
         if self._main_was_visible:
             self.root.withdraw()
-        # Let Tk repaint and the native confirmation dialog fully disappear before the first frame.
+        # Let Tk repaint and any one-time consent dialog fully disappear before the first frame.
         self._pending_after = self.root.after(700, self._launch_worker, task, planner, preview)
 
     def _launch_worker(self, task: str, planner: Any, preview: bool) -> None:
@@ -583,6 +702,19 @@ class SuperdiveApp:
                     self._finish_session(payload)
                 elif kind == "error":
                     self._finish_error(payload)
+                elif kind == "hotkey":
+                    if self.topbar is not None:
+                        self.topbar.summon()
+                elif kind == "tray":
+                    if payload == "open":
+                        self.show_main_window()
+                    elif payload == "summon":
+                        if self.topbar is not None:
+                            self.topbar.summon()
+                    elif payload == "reset_consent":
+                        self.reset_control_consent()
+                    elif payload == "quit":
+                        self.quit_app()
         except queue.Empty:
             pass
         try:
@@ -609,6 +741,21 @@ class SuperdiveApp:
                 step, _action_summary(action), thought or event.get("result", ""))
             if self.topbar is not None:
                 self.topbar.set_status(_shorten(self._last_step_summary, 100))
+        if self.overlay is not None and frame is not None and isinstance(action, dict):
+            target = None
+            name = action.get("action")
+            if name in ("click", "double_click", "move"):
+                target = (action.get("x"), action.get("y"))
+            elif name == "drag":
+                target = (action.get("to_x"), action.get("to_y"))
+            elif name == "scroll" and "x" in action and "y" in action:
+                target = (action.get("x"), action.get("y"))
+            if isinstance(target, tuple) and all(isinstance(v, (int, float)) for v in target):
+                try:
+                    sx, sy = scale_point(float(target[0]), float(target[1]), frame)
+                    self.overlay.show_agent_cursor(sx, sy)
+                except (ActionError, TypeError, ValueError):
+                    pass
         self._append_output(line + "\n")
         if self.current_log is not None:
             record = {
@@ -646,8 +793,8 @@ class SuperdiveApp:
             self.kill_switch = None
         self.session_active = False
         self.stop_event = None
-        if not self.preview_only.get():
-            self.preview_only.set(True)
+        if self.overlay is not None:
+            self.overlay.hide_for_session()
         self.run_button.configure(state="normal", cursor="hand2")
         self.settings_button.configure(state="normal")
         self._on_mode_toggle()
@@ -736,6 +883,18 @@ class SuperdiveApp:
         except Exception:
             pass
         try:
+            if self.hotkey is not None:
+                self.hotkey.stop()
+            if self.tray is not None:
+                self.tray.stop()
+        except Exception:
+            pass
+        try:
+            if self.overlay is not None:
+                self.overlay.destroy()
+        except Exception:
+            pass
+        try:
             if self.topbar is not None:
                 self.topbar.destroy()
         except Exception:
@@ -749,25 +908,61 @@ class SuperdiveApp:
 class TopBar:
     """A persistent, always-on-top command bar shaped like the official Skydive floating pill."""
 
-    WIDTH = 940
+    WIDTH = 860
     HEIGHT = 58
-    PLACEHOLDER = "输入任务，例如：打开记事本输入 hello…"
+    PLACEHOLDER = "输入指令，例如：打开 WPS 并新建文档…"
 
     def __init__(self, app: SuperdiveApp) -> None:
         self.app = app
         self.win = tk.Toplevel(app.root)
+        self.win.withdraw()
         self.win.overrideredirect(True)
         self.win.attributes("-topmost", True)
-        self.win.configure(bg=DARK)
+        self._transparent_key = "#FE00FE"
+        self._rounded = True
+        try:
+            self.win.configure(bg=self._transparent_key)
+            self.win.attributes("-transparentcolor", self._transparent_key)
+        except tk.TclError:
+            self._rounded = False
+            self.win.configure(bg=DARK)
         screen_w = self.win.winfo_screenwidth()
-        self.win.geometry("%dx%d+%d+%d" % (self.WIDTH, self.HEIGHT, max(0, (screen_w - self.WIDTH) // 2), 14))
+        self.win.geometry("%dx%d+%d+%d" % (self.WIDTH, self.HEIGHT, max(0, (screen_w - self.WIDTH) // 2), 12))
         self._icon = ImageTk.PhotoImage(_make_icon(26))
         self._placeholder_active = True
+        self._pulse_on = False
+        self._pulse_phase = 0
+        self._menu: tk.Menu | None = None
+        self.canvas = tk.Canvas(
+            self.win, width=self.WIDTH, height=self.HEIGHT,
+            bg=self._transparent_key if self._rounded else DARK, highlightthickness=0, bd=0,
+        )
+        self.canvas.pack(fill="both", expand=True)
+        self._draw_pill_background()
+        self.container = tk.Frame(self.canvas, bg=DARK)
+        self.canvas.create_window(self.WIDTH // 2, self.HEIGHT // 2, window=self.container,
+                                  width=self.WIDTH - 24, height=self.HEIGHT - 8)
         self._build_idle()
         self._build_running()
         self._build_result()
+        self.win.deiconify()
         self.show_idle(focus=False)
         self.win.lift()
+
+    def _draw_pill_background(self) -> None:
+        c = self.canvas
+        if not self._rounded:
+            c.create_rectangle(0, 0, self.WIDTH, self.HEIGHT, fill=DARK, outline="")
+            return
+        inset, radius = 2, 27
+        x1, y1, x2, y2 = inset, inset + 1, self.WIDTH - inset, self.HEIGHT - inset
+        points = [x1 + radius, y1, x2 - radius, y1, x2, y1, x2, y1 + radius,
+                  x2, y2 - radius, x2, y2, x2 - radius, y2, x1 + radius, y2,
+                  x1, y2, x1, y2 - radius, x1, y1 + radius, x1, y1]
+        # Low-key drop shadow plus a thin cool outline; the transparent key hides the corners.
+        c.create_polygon([p + (0 if i % 2 == 0 else 2) for i, p in enumerate(points)],
+                         smooth=True, splinesteps=28, fill="#020617", outline="")
+        c.create_polygon(points, smooth=True, splinesteps=28, fill="#0B1220", outline="#2B3B57", width=1)
 
     def _flat_button(self, parent: tk.Misc, text: str, command: Any, *, fg: str = "#94A3B8",
                      bg: str = DARK, pad: int = 8, bold: bool = False) -> tk.Button:
@@ -778,70 +973,128 @@ class TopBar:
         )
 
     def _build_idle(self) -> None:
-        frame = tk.Frame(self.win, bg=DARK)
+        frame = tk.Frame(self.container, bg=DARK)
         self.idle_frame = frame
-        tk.Label(frame, image=self._icon, bg=DARK).pack(side="left", padx=(14, 10))
+        tk.Label(frame, image=self._icon, bg=DARK).pack(side="left", padx=(4, 8))
         self.mode_btn = tk.Button(
             frame, text="mock · 预览 ▾", command=self.app.toggle_preview_from_bar, bg="#1E293B",
             fg="#CBD5E1", activebackground="#334155", activeforeground="#F8FAFC", relief="flat", bd=0,
-            highlightthickness=0, padx=10, pady=5, cursor="hand2", font=self.app._f(11, "bold"),
+            highlightthickness=0, padx=9, pady=4, cursor="hand2", font=self.app._f(11, "bold"),
         )
         self.mode_btn.pack(side="left")
-        self._flat_button(frame, "退出", self.app.quit_app, pad=8).pack(side="right", padx=(0, 10))
-        self._flat_button(frame, "展开", self.app.show_main_window, pad=8).pack(side="right")
+        self._flat_button(frame, "⋯", self._open_menu, pad=6).pack(side="right", padx=(2, 2))
+        self._flat_button(frame, "展开", self.app.show_main_window, pad=7).pack(side="right")
         self.go_btn = tk.Button(
-            frame, text="预览", command=self._submit, bg=PRIMARY, fg="#FFFFFF", activebackground=PRIMARY_DARK,
-            activeforeground="#FFFFFF", relief="flat", bd=0, highlightthickness=0, padx=14, pady=4,
+            frame, text="开始", command=self._submit, bg=PRIMARY, fg="#FFFFFF", activebackground=PRIMARY_DARK,
+            activeforeground="#FFFFFF", relief="flat", bd=0, highlightthickness=0, padx=13, pady=4,
             cursor="hand2", font=self.app._f(11, "bold"),
         )
-        self.go_btn.pack(side="right", padx=(0, 6))
+        self.go_btn.pack(side="right", padx=(0, 4))
         self.entry_var = tk.StringVar()
         self.entry = tk.Entry(
             frame, textvariable=self.entry_var, bg="#1E293B", fg="#F8FAFC", insertbackground="#F8FAFC",
             relief="flat", bd=0, highlightthickness=0, font=self.app._f(13), width=16,
         )
-        self.entry.pack(side="left", fill="x", expand=True, padx=(10, 8), ipady=6)
+        self.entry.pack(side="left", fill="x", expand=True, padx=(8, 6), ipady=5)
         self.entry.bind("<Return>", self._submit)
         self.entry.bind("<FocusIn>", self._entry_focus_in)
         self.entry.bind("<FocusOut>", self._entry_focus_out)
         self._set_placeholder()
 
     def _build_running(self) -> None:
-        frame = tk.Frame(self.win, bg=DARK)
+        frame = tk.Frame(self.container, bg=DARK)
         self.run_frame = frame
-        dot = tk.Canvas(frame, width=12, height=12, bg=DARK, highlightthickness=0)
-        dot.pack(side="left", padx=(16, 9))
-        dot.create_oval(2, 2, 10, 10, fill="#22C55E", outline="")
+        self.run_dot = tk.Canvas(frame, width=12, height=12, bg=DARK, highlightthickness=0)
+        self.run_dot.pack(side="left", padx=(8, 9))
+        self._run_oval = self.run_dot.create_oval(2, 2, 10, 10, fill="#22C55E", outline="")
         self.run_title_var = tk.StringVar(value="")
         tk.Label(frame, textvariable=self.run_title_var, bg=DARK, fg="#F8FAFC",
                  font=self.app._f(12, "bold")).pack(side="left")
-        self._flat_button(frame, "退出", self.app.quit_app, pad=8).pack(side="right", padx=(0, 10))
+        self._flat_button(frame, "⋯", self._open_menu, pad=6).pack(side="right", padx=(2, 2))
+        self._flat_button(frame, "展开", self.app.show_main_window, pad=7).pack(side="right")
         tk.Button(
             frame, text="停止  Esc×2", command=self.app.stop_session, bg="#EF4444", fg="#FFFFFF",
             activebackground="#DC2626", activeforeground="#FFFFFF", relief="flat", bd=0, highlightthickness=0,
             padx=12, pady=3, cursor="hand2", font=self.app._f(11, "bold"),
-        ).pack(side="right", padx=(0, 6))
+        ).pack(side="right", padx=(0, 4))
         self.run_status_var = tk.StringVar(value="正在观察屏幕…")
         tk.Label(frame, textvariable=self.run_status_var, bg=DARK, fg="#94A3B8", anchor="w",
-                 font=self.app._f(12)).pack(side="left", fill="x", expand=True, padx=(14, 8))
+                 font=self.app._f(12)).pack(side="left", fill="x", expand=True, padx=(14, 6))
 
     def _build_result(self) -> None:
-        frame = tk.Frame(self.win, bg=DARK)
+        frame = tk.Frame(self.container, bg=DARK)
         self.result_frame = frame
         self.result_dot = tk.Canvas(frame, width=12, height=12, bg=DARK, highlightthickness=0)
-        self.result_dot.pack(side="left", padx=(16, 9))
+        self.result_dot.pack(side="left", padx=(8, 9))
         self._result_oval = self.result_dot.create_oval(2, 2, 10, 10, fill="#22C55E", outline="")
         self.result_var = tk.StringVar(value="")
         tk.Label(frame, textvariable=self.result_var, bg=DARK, fg="#F8FAFC", anchor="w",
-                 font=self.app._f(12)).pack(side="left", fill="x", expand=True, padx=(0, 8))
-        self._flat_button(frame, "退出", self.app.quit_app, pad=8).pack(side="right", padx=(0, 10))
-        self._flat_button(frame, "展开", self.app.show_main_window, pad=8).pack(side="right")
+                 font=self.app._f(12)).pack(side="left", fill="x", expand=True, padx=(0, 6))
+        self._flat_button(frame, "⋯", self._open_menu, pad=6).pack(side="right", padx=(2, 2))
+        self._flat_button(frame, "展开", self.app.show_main_window, pad=7).pack(side="right")
         self.continue_btn = tk.Button(
             frame, text="新任务", command=self._new_task, bg="#1E293B", fg="#E2E8F0", activebackground="#334155",
             activeforeground="#FFFFFF", relief="flat", bd=0, highlightthickness=0, padx=12, pady=4,
             cursor="hand2", font=self.app._f(11, "bold"),
         )
-        self.continue_btn.pack(side="right", padx=(0, 6))
+        self.continue_btn.pack(side="right", padx=(0, 4))
+
+    def _open_menu(self) -> None:
+        if self._menu is not None:
+            try:
+                self._menu.destroy()
+            except tk.TclError:
+                pass
+        menu = tk.Menu(
+            self.win, tearoff=0, bg="#111C2E", fg="#E2E8F0", activebackground=PRIMARY,
+            activeforeground="#FFFFFF", bd=0, activeborderwidth=0, font=self.app._f(11),
+        )
+        menu.add_command(label="展开主窗口", command=self.app.show_main_window)
+        menu.add_command(label="隐藏顶部小框", command=self.hide)
+        if self.app.hotkey is not None and self.app.hotkey.label:
+            menu.add_command(label="唤起小框   " + self.app.hotkey.label, command=self.summon)
+        menu.add_separator()
+        menu.add_command(label="重置控制授权…", command=self.app.reset_control_consent)
+        menu.add_separator()
+        menu.add_command(label="退出 Superdive", command=self.app.quit_app)
+        self._menu = menu
+        try:
+            x = self.win.winfo_rootx() + self.WIDTH - 208
+            y = self.win.winfo_rooty() + self.HEIGHT - 4
+            menu.tk_popup(x, y)
+        finally:
+            try:
+                menu.grab_release()
+            except tk.TclError:
+                pass
+
+    def hide(self) -> None:
+        try:
+            self.win.withdraw()
+        except tk.TclError:
+            pass
+
+    def summon(self) -> None:
+        try:
+            self.win.deiconify()
+            self.win.attributes("-topmost", True)
+            self.win.lift()
+        except tk.TclError:
+            return
+        if not self.app.session_active:
+            self.entry_var.set("")
+            self._set_placeholder()
+            self.show_idle(focus=True)
+
+    def _pulse_dot(self) -> None:
+        if not self._pulse_on:
+            return
+        try:
+            self.run_dot.itemconfigure(self._run_oval, fill="#22C55E" if self._pulse_phase % 2 == 0 else "#14532D")
+            self._pulse_phase += 1
+            self.win.after(620, self._pulse_dot)
+        except tk.TclError:
+            pass
 
     def _show_frame(self, frame: tk.Frame) -> None:
         for candidate in (self.idle_frame, self.run_frame, self.result_frame):
@@ -898,20 +1151,24 @@ class TopBar:
         if preview:
             self.go_btn.configure(text="预览", bg=PRIMARY, activebackground=PRIMARY_DARK)
         else:
-            self.go_btn.configure(text="执行", bg=RED, activebackground="#B91C1C")
+            self.go_btn.configure(text="开始", bg=RED, activebackground="#B91C1C")
 
     def begin_run(self, planner_name: str, preview: bool) -> None:
         self.run_title_var.set("Superdive · %s · %s" % (self._model_label(planner_name),
                                                        "仅预览" if preview else "执行中"))
         self.run_status_var.set("正在观察屏幕…")
         self._show_frame(self.run_frame)
+        self._pulse_on = True
+        self._pulse_phase = 0
+        self._pulse_dot()
         self.win.lift()
 
     def set_status(self, text: str) -> None:
-        self.run_status_var.set(text)
+        self.run_status_var.set(_shorten(text, 54))
 
     def show_result(self, text: str, ok: bool = True, preview: bool = False) -> None:
-        self.result_var.set(_shorten(text, 72))
+        self._pulse_on = False
+        self.result_var.set(_shorten(text, 54))
         self.result_dot.itemconfigure(self._result_oval, fill="#22C55E" if ok else "#F87171")
         if preview:
             self.continue_btn.configure(text="执行任务", command=self._execute_from_preview, bg=PRIMARY,
@@ -923,6 +1180,7 @@ class TopBar:
         self.win.lift()
 
     def show_idle(self, focus: bool = False) -> None:
+        self._pulse_on = False
         self._show_frame(self.idle_frame)
         self.refresh_mode()
         if focus:
