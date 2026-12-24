@@ -33,6 +33,134 @@ class _MSG(ctypes.Structure):
     ]
 
 
+class SingleInstance:
+    """Named-mutex guard + named event so a second launch summons the first instance."""
+
+    ERROR_ALREADY_EXISTS = 183
+    EVENT_MODIFY_STATE = 0x0002
+    SYNCHRONIZE = 0x00100000
+    WAIT_OBJECT_0 = 0
+
+    def __init__(
+        self,
+        mutex_name: str = r"Local\SuperdiveGUI",
+        event_name: str = r"Local\SuperdiveSummon",
+    ) -> None:
+        self.mutex_name = mutex_name
+        self.event_name = event_name
+        self._mutex: int | None = None
+        self._event: int | None = None
+        self._stop = threading.Event()
+        self._watcher: threading.Thread | None = None
+        self.error: int | None = None
+
+    def _kernel32(self) -> Any:
+        kernel32 = ctypes.windll.kernel32
+        kernel32.CreateMutexW.restype = wintypes.HANDLE
+        kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
+        kernel32.CreateEventW.restype = wintypes.HANDLE
+        kernel32.CreateEventW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.BOOL, wintypes.LPCWSTR]
+        kernel32.OpenEventW.restype = wintypes.HANDLE
+        kernel32.OpenEventW.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR]
+        kernel32.SetEvent.argtypes = [wintypes.HANDLE]
+        kernel32.SetEvent.restype = wintypes.BOOL
+        kernel32.ResetEvent.argtypes = [wintypes.HANDLE]
+        kernel32.ResetEvent.restype = wintypes.BOOL
+        kernel32.WaitForSingleObject.restype = wintypes.DWORD
+        kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        return kernel32
+
+    def _signal_existing(self) -> bool:
+        if os.name != "nt":
+            return False
+        kernel32 = self._kernel32()
+        event = kernel32.OpenEventW(self.EVENT_MODIFY_STATE | self.SYNCHRONIZE, False, self.event_name)
+        if not event:
+            return False
+        try:
+            return bool(kernel32.SetEvent(event))
+        finally:
+            kernel32.CloseHandle(event)
+
+    def acquire(self) -> bool:
+        """Return True for the first instance; a second one signals the existing app and returns False."""
+
+        if os.name != "nt":
+            return True
+        kernel32 = self._kernel32()
+        # Create/open the event first so the first instance always has something to listen on.
+        self._event = kernel32.CreateEventW(None, True, False, self.event_name) or None
+        mutex = kernel32.CreateMutexW(None, False, self.mutex_name)
+        error = int(kernel32.GetLastError())
+        if not mutex:
+            self.error = error
+            self._close_handles()
+            return False
+        if error == self.ERROR_ALREADY_EXISTS:
+            self.error = error
+            kernel32.CloseHandle(mutex)
+            self._signal_existing()
+            self._close_handles()
+            return False
+        self._mutex = int(mutex)
+        self.error = 0
+        return True
+
+    def start_summon_watcher(self, callback: Callable[[], None]) -> None:
+        if os.name != "nt" or not self._event:
+            return
+        if self._watcher is not None and self._watcher.is_alive():
+            return
+        kernel32 = self._kernel32()
+        event = self._event
+        self._stop.clear()
+
+        def watch() -> None:
+            while not self._stop.is_set():
+                result = kernel32.WaitForSingleObject(event, 250)
+                if result == self.WAIT_OBJECT_0:
+                    kernel32.ResetEvent(event)
+                    if self._stop.is_set():
+                        break
+                    try:
+                        callback()
+                    except Exception:
+                        pass
+
+        self._watcher = threading.Thread(target=watch, name="superdive-instance", daemon=True)
+        self._watcher.start()
+
+    def _close_handles(self) -> None:
+        if os.name != "nt":
+            return
+        kernel32 = ctypes.windll.kernel32
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        for attr in ("_event", "_mutex"):
+            handle = getattr(self, attr)
+            setattr(self, attr, None)
+            if handle:
+                try:
+                    kernel32.CloseHandle(handle)
+                except Exception:
+                    pass
+
+    def close(self) -> None:
+        self._stop.set()
+        if os.name == "nt" and self._event:
+            try:
+                ctypes.windll.kernel32.SetEvent(self._event)
+            except Exception:
+                pass
+        watcher = self._watcher
+        self._watcher = None
+        if watcher is not None and watcher.is_alive():
+            watcher.join(timeout=1.0)
+        self._close_handles()
+
+
 class HotkeyListener:
     """Register a system-wide key chord in a tiny message-loop thread.
 

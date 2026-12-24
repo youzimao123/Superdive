@@ -20,6 +20,7 @@
 - **一次性控制授权**：第一次真实执行时弹出授权对话框（看屏、动手、外发、停止方式都写明）。允许后记住在本机 `consent.json`，之后不再逐次确认；菜单里可「重置控制授权」。授权文件和 `.env` 一样不进 git。
 - **Agent 自有光标 + 观察框**：真实运行时全屏覆盖一个鼠标穿透、点击穿透的透明层：围住最近前台窗口的蓝色观察框，以及标记动作落点的 Agent 箭头光标。观察层用 `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` 排除在发给模型的截图之外，模型看不到自己的覆盖层。**注意：目前它是视觉层；实际点击仍通过 `SetCursorPos` + `SendInput` 移动系统指针，还不像官方那样保留用户的原生指针。**
 - **全局快捷键 + 系统托盘**：`Ctrl+Shift+Space` 优先，若被系统/输入法占用会自动退到 `Ctrl+Alt+Space`（实际按键显示在「⋯」菜单与托盘菜单里）。托盘菜单包含打开主窗口、唤起小框、重置授权、退出。
+- **只允许一个实例**：重复双击 `Superdive.exe` 不会叠出第二个 Agent/顶栏/托盘；第二个进程会通知已有实例把顶部小框唤到前台后退出。每次运行的日志目录带毫秒后缀，避免同一秒启动时互相覆盖；授权框还开着时也拦住再次提交，防止同一进程重复开会话。
 - **模型设置弹窗**：点「模型设置」可以填 Base URL / 模型名 / API Key（保存到本机 `.env`），也可以切回离线 mock。
 
 ## 快速开始
@@ -143,7 +144,7 @@ SUPERDIVE_API_KEY=你的APIKey
 - `superdive/cli.py` — 命令行
 - `superdive/gui.py` — Tkinter 窗口界面（主窗口、圆角顶部小框 `TopBar`、一次性授权、模型设置）
 - `superdive/overlay.py` — 鼠标穿透的观察框 + Agent 光标透明覆盖层、`WDA_EXCLUDEFROMCAPTURE`
-- `superdive/desktop.py` — Win32 全局快捷键 `HotkeyListener`、pystray 托盘 `TrayIcon`
+- `superdive/desktop.py` — Win32 单实例 `SingleInstance`、全局快捷键 `HotkeyListener`、pystray 托盘 `TrayIcon`
 - `build-gui-exe.cmd` — 打包窗口版 `Superdive.exe`（onedir，项目根目录）
 - `tools/mock_model_server.py` — 本地 mock 视觉模型（HTTP）
 - `tools/input_selftest.py` — 真实鼠标/键盘输入自测
@@ -159,10 +160,11 @@ SUPERDIVE_API_KEY=你的APIKey
 - 离线 mock live：`wait → done` 两步循环，日志与退出码正常。
 - HTTP 路径：本地 mock 模型收到两次带 `image_url` 的请求，模型回复被解析并执行到 `done`。
 - 真实输入自测：SendInput 点击自测窗口按钮成功；Unicode 输入 `hello Superdive 你好` 成功；`Ctrl+A` 全选后替换为 `hotkey works 快捷键正常` 成功。
-- 20 个单元测试全部通过。
+- 22 个单元测试全部通过（含单实例互斥/第二实例唤醒第一实例）。
 - 真实模型单步预览：当前配置的 `gpt-6.1-terra` 对「打开WPS」返回 `{"action":"launch","app":"WPS Office"}`；本机开始菜单解析出 `WPS Office.lnk`。
 - M1 GUI 冒烟（2026-12-24）：`tools/gui_smoketest.py` 通过——圆角顶部小框 idle/running/result 截图、观察框 + Agent 光标截图证据、覆盖层鼠标穿透（`WindowFromPoint` 命中下方窗口）、`WDA_EXCLUDEFROMCAPTURE` 成功排除覆盖层、一次性授权对话框自动接受、离线 mock 预览 → 点「执行任务」live（wait → done）、默认执行模式 live 后保持、顶部小框直接提交预览、模型设置弹窗、托盘创建成功、隐藏小框后 `WM_HOTKEY` 消息循环把它唤回。
 - 全局快捷键本机实际注册为 `Ctrl+Alt+Space`（`Ctrl+Shift+Space` 已被占用，走了回退档位）；托盘图标可用。
+- 单实例：重复启动第二次时不能拿到互斥量，会给已有实例发 `Local\SuperdiveSummon` 事件并退出；对应单元测试通过。
 
 **未验证 / 还没做：**
 

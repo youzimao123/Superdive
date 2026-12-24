@@ -20,7 +20,7 @@ from . import __version__
 from .actions import ActionError, WindowsExecutor, scale_point
 from .capture import ScreenSampler, enable_dpi_awareness
 from .config import load_dotenv, update_dotenv
-from .desktop import HotkeyListener, TrayIcon
+from .desktop import HotkeyListener, SingleInstance, TrayIcon
 from .loop import LoopResult, run_task
 from .overlay import ObservationOverlay
 from .planner import MockPlanner, OpenAICompatiblePlanner
@@ -116,8 +116,9 @@ def _action_summary(action: Any) -> str:
 
 
 class SuperdiveApp:
-    def __init__(self, root: tk.Tk) -> None:
+    def __init__(self, root: tk.Tk, instance: SingleInstance | None = None) -> None:
         self.root = root
+        self.instance = instance
         self.app_dir = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parents[1]
         self.env_path = self.app_dir / ".env"
         load_dotenv(self.env_path)
@@ -134,6 +135,7 @@ class SuperdiveApp:
         )
         self._q: queue.Queue = queue.Queue()
         self.session_active = False
+        self._starting_session = False
         self.stop_event: threading.Event | None = None
         self.kill_switch: KillSwitch | None = None
         self.sampler: ScreenSampler | None = None
@@ -168,6 +170,8 @@ class SuperdiveApp:
             hotkey_label=self.hotkey.label,
         )
         self.tray.start()
+        if self.instance is not None:
+            self.instance.start_summon_watcher(lambda: self._q.put(("instance", None)))
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         self.root.after(80, self._poll_events)
 
@@ -593,16 +597,20 @@ class SuperdiveApp:
         return self.start_task(task, preview, parent=parent)
 
     def start_task(self, task: str, preview: bool, *, parent: tk.Misc | None = None) -> bool:
-        if self.session_active:
+        if self.session_active or self._starting_session:
             return False
-        parent = parent or self.root
-        planner = self._make_planner(parent)
-        if planner is None:
-            return False
-        if not preview and not self._ensure_control_consent(parent):
-            return False
-        self._start_session(task, planner, preview)
-        return True
+        self._starting_session = True
+        try:
+            parent = parent or self.root
+            planner = self._make_planner(parent)
+            if planner is None:
+                return False
+            if not preview and not self._ensure_control_consent(parent):
+                return False
+            self._start_session(task, planner, preview)
+            return True
+        finally:
+            self._starting_session = False
 
     def toggle_preview_from_bar(self) -> None:
         if self.session_active:
@@ -637,7 +645,8 @@ class SuperdiveApp:
         self.log_text.configure(state="disabled")
         self._append_output("任务：%s\n" % task)
         self._append_output("模型：%s  ·  模式：%s\n\n" % (planner.name, "只预览" if preview else "真实执行（会操作鼠标键盘）"))
-        self.current_log = self.app_dir / "runs" / time.strftime("gui-%Y%m%d-%H%M%S") / "steps.jsonl"
+        run_name = time.strftime("gui-%Y%m%d-%H%M%S") + "-%03d" % (int(time.time() * 1000) % 1000)
+        self.current_log = self.app_dir / "runs" / run_name / "steps.jsonl"
         try:
             self.current_log.parent.mkdir(parents=True, exist_ok=True)
         except OSError:
@@ -703,6 +712,9 @@ class SuperdiveApp:
                 elif kind == "error":
                     self._finish_error(payload)
                 elif kind == "hotkey":
+                    if self.topbar is not None:
+                        self.topbar.summon()
+                elif kind == "instance":
                     if self.topbar is not None:
                         self.topbar.summon()
                 elif kind == "tray":
@@ -1217,18 +1229,25 @@ class TopBar:
 
 def main() -> int:
     enable_dpi_awareness()
+    instance = SingleInstance()
+    if not instance.acquire():
+        # Another Superdive already owns the desktop. We already poked its summon event.
+        return 0
     try:
-        root = tk.Tk()
-    except Exception as exc:
         try:
-            import ctypes
-            ctypes.windll.user32.MessageBoxW(0, "Superdive 界面启动失败：\n%s" % exc, "Superdive", 0x10)
-        except Exception:
-            pass
-        return 1
-    app = SuperdiveApp(root)
-    root.mainloop()
-    return 0
+            root = tk.Tk()
+        except Exception as exc:
+            try:
+                import ctypes
+                ctypes.windll.user32.MessageBoxW(0, "Superdive 界面启动失败：\n%s" % exc, "Superdive", 0x10)
+            except Exception:
+                pass
+            return 1
+        SuperdiveApp(root, instance=instance)
+        root.mainloop()
+        return 0
+    finally:
+        instance.close()
 
 
 if __name__ == "__main__":
