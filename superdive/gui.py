@@ -27,6 +27,14 @@ from .overlay import ObservationOverlay
 from .planner import MockPlanner, OpenAICompatiblePlanner
 from .realtime import DEFAULT_REALTIME_MODEL, DEFAULT_REALTIME_REGION, QwenRealtimePlanner
 from .safety import KillSwitch
+from .voice import (
+    MAX_RECORD_SECONDS,
+    MicrophoneRecorder,
+    VoiceError,
+    WindowsSpeaker,
+    env_flag,
+    transcribe_wav,
+)
 
 BG = "#F4F6FB"
 CARD = "#FFFFFF"
@@ -128,6 +136,8 @@ class SuperdiveApp:
 
         self.planner_mode = tk.StringVar(value=self._default_planner())
         self.preview_only = tk.BooleanVar(value=False)
+        self.voice_input_enabled = tk.BooleanVar(value=env_flag("SUPERDIVE_VOICE_INPUT"))
+        self.voice_output_enabled = tk.BooleanVar(value=env_flag("SUPERDIVE_VOICE_OUTPUT"))
         self.run_button_text = tk.StringVar(value="开始预览（只看不动）")
         self.model_title = tk.StringVar(value="")
         self.model_sub = tk.StringVar(value="")
@@ -153,13 +163,22 @@ class SuperdiveApp:
         self._last_task = ""
         self.current_log: Path | None = None
         self.last_result: LoopResult | None = None
+        self._voice_recorder: MicrophoneRecorder | None = None
+        self._voice_recording = False
+        self._voice_busy = False
+        self._voice_source = "main"
+        self._voice_poll_after: str | None = None
+        self._voice_state = "idle"
+        self._voice_speaker = WindowsSpeaker()
 
         self._configure_root()
         self._build_ui()
         self._refresh_model_status()
         self._on_mode_toggle()
+        self._set_voice_state("idle")
         self.topbar = TopBar(self)
         self.topbar.refresh_mode()
+        self.topbar.refresh_voice_controls()
         self.overlay = ObservationOverlay(self.root, self.family)
         self.hotkey = HotkeyListener(lambda: self._q.put(("hotkey", None)))
         self.hotkey.start()
@@ -260,7 +279,14 @@ class SuperdiveApp:
         self.settings_button.pack(side="right")
 
         # Task input card.
-        tk.Label(right, text="任务", bg=BG, fg=TEXT, font=self._f(15, "bold"), anchor="w").pack(fill="x")
+        task_head = tk.Frame(right, bg=BG)
+        task_head.pack(fill="x")
+        tk.Label(task_head, text="任务", bg=BG, fg=TEXT, font=self._f(15, "bold"), anchor="w").pack(side="left")
+        self.voice_btn = tk.Button(
+            task_head, text="语音输入", command=self.toggle_voice_input, bg=BG, fg=PRIMARY,
+            activebackground=BG, activeforeground=PRIMARY_DARK, relief="flat", bd=0, highlightthickness=0,
+            cursor="hand2", font=self._f(11, "bold"),
+        )
         task_card = tk.Frame(right, bg=CARD, highlightbackground=LINE, highlightthickness=1)
         task_card.pack(fill="x", pady=(6, 0))
         self.task_text = tk.Text(task_card, height=4, wrap="word", bg=CARD, fg=TEXT, relief="flat", bd=0,
@@ -283,6 +309,19 @@ class SuperdiveApp:
         self.mode_desc = tk.Label(mode_card, bg=CARD, fg=MUTED, font=self._f(11), justify="left", anchor="w",
                                   wraplength=620)
         self.mode_desc.pack(fill="x", padx=16, pady=(2, 10))
+        voice_row = tk.Frame(mode_card, bg=CARD)
+        voice_row.pack(fill="x", padx=14, pady=(0, 8))
+        for text, variable in (
+            ("语音输入", self.voice_input_enabled),
+            ("语音播报结果", self.voice_output_enabled),
+        ):
+            tk.Checkbutton(
+                voice_row, text=text, variable=variable, command=self._on_voice_toggle, bg=CARD, fg=TEXT,
+                activebackground=CARD, activeforeground=TEXT, selectcolor=CARD, highlightthickness=0, bd=0,
+                font=self._f(12, "bold"), anchor="w", cursor="hand2",
+            ).pack(side="left", padx=(0, 14))
+        tk.Label(voice_row, text="默认关闭；语音只在你点击时录，转成文字确认后再开始", bg=CARD, fg=MUTED,
+                 font=self._f(10), anchor="w").pack(side="left")
 
         # Primary action button.
         self.run_button = tk.Button(right, textvariable=self.run_button_text, command=self.on_run, bg=PRIMARY,
@@ -337,6 +376,183 @@ class SuperdiveApp:
         if self._placeholder_on:
             return ""
         return self.task_text.get("1.0", "end-1c").strip()
+
+    # ------------------------------------------------------------------ voice
+    def _set_voice_state(self, state: str) -> None:
+        self._voice_state = state
+        if self.voice_input_enabled.get():
+            if not self.voice_btn.winfo_manager():
+                self.voice_btn.pack(side="right")
+            labels = {"idle": "语音输入", "recording": "停止说话 ●", "recognizing": "识别中…"}
+            self.voice_btn.configure(
+                text=labels.get(state, "语音输入"), fg=RED if state == "recording" else PRIMARY,
+                state="disabled" if state == "recognizing" else "normal",
+            )
+        elif self.voice_btn.winfo_manager():
+            self.voice_btn.pack_forget()
+        if self.topbar is not None:
+            self.topbar.refresh_voice_controls()
+
+    def _on_voice_toggle(self) -> None:
+        input_on = bool(self.voice_input_enabled.get())
+        output_on = bool(self.voice_output_enabled.get())
+        if not input_on and self._voice_recording:
+            self._cancel_voice_recording()
+            self._set_voice_state("idle")
+        if not output_on:
+            self._voice_speaker.stop()
+        values = {
+            "SUPERDIVE_VOICE_INPUT": "1" if input_on else "0",
+            "SUPERDIVE_VOICE_OUTPUT": "1" if output_on else "0",
+        }
+        try:
+            update_dotenv(self.env_path, values)
+        except OSError as exc:
+            self._append_output("语音设置保存失败：%s\n" % exc)
+        os.environ.update(values)
+        self._set_voice_state(self._voice_state if input_on else "idle")
+
+    def _set_task_text(self, text: str) -> None:
+        self.task_text.delete("1.0", "end")
+        self._placeholder_on = False
+        self.task_text.insert("1.0", text)
+        if self.root.winfo_viewable():
+            self.task_text.focus_set()
+            self.task_text.mark_set("insert", "end")
+            self.task_text.see("insert")
+
+    def toggle_voice_input(self) -> None:
+        if not self.voice_input_enabled.get():
+            return
+        if self._voice_recording:
+            self.stop_voice_input()
+            return
+        if self._voice_busy:
+            self._append_output("正在识别语音，请稍候…\n")
+            return
+        if self.session_active or self._starting_session:
+            self._append_output("任务运行中不能录语音；任务结束后再试。\n")
+            return
+        api_key = (os.environ.get("SUPERDIVE_REALTIME_API_KEY", "").strip()
+                   or os.environ.get("DASHSCOPE_API_KEY", "").strip())
+        if not api_key:
+            messagebox.showwarning(
+                "语音输入尚未配置",
+                "语音识别使用百炼 API Key。\n请先在「模型设置」→「千问实时音视频」填写并保存 API Key。",
+                parent=self.root if self.root.winfo_viewable() else None,
+            )
+            return
+        recorder = MicrophoneRecorder(samplerate=16000, max_seconds=MAX_RECORD_SECONDS)
+        try:
+            recorder.start()
+        except VoiceError as exc:
+            self._append_output("语音输入启动失败：%s\n" % exc)
+            self._set_voice_state("idle")
+            return
+        self._voice_recorder = recorder
+        self._voice_source = "main" if self.root.winfo_viewable() else "topbar"
+        self._voice_recording = True
+        self._set_voice_state("recording")
+        self._append_output("开始录音…再点一次「停止说话」结束（最多 %.0f 秒）\n" % MAX_RECORD_SECONDS)
+        self._voice_poll_after = self.root.after(100, self._poll_voice_recording)
+
+    def _poll_voice_recording(self) -> None:
+        self._voice_poll_after = None
+        if not self._voice_recording or self._voice_recorder is None:
+            return
+        if self._voice_recorder.overflowed or self._voice_recorder.duration >= MAX_RECORD_SECONDS + 0.2:
+            self._append_output("录音达到 %.0f 秒上限，自动结束。\n" % MAX_RECORD_SECONDS)
+            self.stop_voice_input()
+            return
+        self._voice_poll_after = self.root.after(100, self._poll_voice_recording)
+
+    def _cancel_voice_recording(self) -> None:
+        self._voice_recording = False
+        if self._voice_poll_after is not None:
+            try:
+                self.root.after_cancel(self._voice_poll_after)
+            except tk.TclError:
+                pass
+            self._voice_poll_after = None
+        recorder, self._voice_recorder = self._voice_recorder, None
+        if recorder is not None:
+            recorder.cancel()
+
+    def stop_voice_input(self) -> None:
+        if not self._voice_recording:
+            return
+        self._voice_recording = False
+        if self._voice_poll_after is not None:
+            try:
+                self.root.after_cancel(self._voice_poll_after)
+            except tk.TclError:
+                pass
+            self._voice_poll_after = None
+        recorder, self._voice_recorder = self._voice_recorder, None
+        try:
+            wav = recorder.stop() if recorder is not None else b""
+        except VoiceError as exc:
+            self._append_output("录音失败：%s\n" % exc)
+            self._set_voice_state("idle")
+            return
+        self._voice_busy = True
+        self._set_voice_state("recognizing")
+        self._append_output("正在识别语音…\n")
+        threading.Thread(target=self._voice_worker, args=(wav,), daemon=True, name="superdive-voice").start()
+
+    def _voice_worker(self, wav: bytes) -> None:
+        try:
+            text = transcribe_wav(
+                wav,
+                api_key=(os.environ.get("SUPERDIVE_REALTIME_API_KEY", "").strip()
+                         or os.environ.get("DASHSCOPE_API_KEY", "").strip()),
+                workspace=os.environ.get("SUPERDIVE_REALTIME_WORKSPACE", "").strip(),
+                region=os.environ.get("SUPERDIVE_REALTIME_REGION", DEFAULT_REALTIME_REGION).strip() or DEFAULT_REALTIME_REGION,
+                timeout=60.0,
+            )
+            self._q.put(("voice", ("ok", text)))
+        except Exception as exc:
+            self._q.put(("voice", ("error", str(exc))))
+
+    def _finish_voice_result(self, status: str, payload: str) -> None:
+        self._voice_busy = False
+        self._set_voice_state("idle")
+        if status != "ok":
+            self._append_output("语音识别失败：%s\n" % payload)
+            return
+        text = str(payload).strip()
+        if not text:
+            self._append_output("没有识别到语音内容，请再试一次。\n")
+            return
+        if self._voice_source == "main":
+            existing = self._task_value()
+        else:
+            existing = self.topbar._task_text() if self.topbar is not None else self._task_value()
+        combined = (existing + " " + text).strip() if existing else text
+        self._set_task_text(combined)
+        if self.topbar is not None:
+            self.topbar.entry_var.set(combined)
+            self.topbar.entry.icursor("end")
+            self.topbar._sync_placeholder()
+            if self._voice_source == "topbar":
+                self.topbar.show_idle(focus=True)
+        self._append_output("语音识别：%s\n确认文字后按回车开始（还可先编辑）。\n" % text)
+
+    def _speak_result(self, result: LoopResult) -> None:
+        if not self.voice_output_enabled.get():
+            return
+        if result.status == "done":
+            text = "完成：" + result.message
+        elif result.status == "preview":
+            text = "预览：" + (self._last_step_summary or "已给出下一步")
+        elif result.status == "stopped":
+            text = "已停止"
+        else:
+            text = "任务未完成：" + _shorten(result.message, 80)
+        try:
+            self._voice_speaker.speak(text[:300])
+        except Exception:
+            pass
 
     # ------------------------------------------------------------ model state
     def _refresh_model_status(self) -> None:
@@ -730,8 +946,12 @@ class SuperdiveApp:
     def start_task(self, task: str, preview: bool, *, parent: tk.Misc | None = None) -> bool:
         if self.session_active or self._starting_session:
             return False
+        if self._voice_recording or self._voice_busy:
+            self._append_output("请先结束语音输入并等待识别完成。\n")
+            return False
         self._starting_session = True
         try:
+            self._voice_speaker.stop()
             parent = parent or self.root
             planner = self._make_planner(parent)
             if planner is None:
@@ -849,6 +1069,9 @@ class SuperdiveApp:
                     self._finish_session(payload)
                 elif kind == "error":
                     self._finish_error(payload)
+                elif kind == "voice":
+                    status, detail = payload
+                    self._finish_voice_result(status, detail)
                 elif kind == "hotkey":
                     if self.topbar is not None:
                         self.topbar.summon()
@@ -1000,6 +1223,7 @@ class SuperdiveApp:
             self._append_output("日志：%s\n" % self.current_log)
         if self.topbar is not None:
             self.topbar.show_result(bar_text or "任务结束", ok=bar_ok, preview=(result.status == "preview"))
+        self._speak_result(result)
 
     def _finish_error(self, exc: Exception) -> None:
         self._cleanup_session()
@@ -1007,6 +1231,11 @@ class SuperdiveApp:
         self._append_output("\n" + message + "\n")
         if self.topbar is not None:
             self.topbar.show_result(_shorten(message, 80), ok=False)
+        if self.voice_output_enabled.get():
+            try:
+                self._voice_speaker.speak("出错了，请查看界面。")
+            except Exception:
+                pass
 
     def _append_output(self, text: str) -> None:
         try:
@@ -1041,6 +1270,12 @@ class SuperdiveApp:
                 self.sampler.stop()
             if self.kill_switch is not None:
                 self.kill_switch.stop()
+        except Exception:
+            pass
+        try:
+            if self._voice_recording:
+                self._cancel_voice_recording()
+            self._voice_speaker.stop()
         except Exception:
             pass
         try:
@@ -1151,6 +1386,12 @@ class TopBar:
             cursor="hand2", font=self.app._f(11, "bold"),
         )
         self.go_btn.pack(side="right", padx=(0, 4))
+        # Created here but packed only while "语音输入" is enabled.
+        self.mic_btn = tk.Button(
+            frame, text="语音", command=self.app.toggle_voice_input, bg="#1E293B", fg="#CBD5E1",
+            activebackground="#334155", activeforeground="#F8FAFC", relief="flat", bd=0,
+            highlightthickness=0, padx=8, pady=4, cursor="hand2", font=self.app._f(11, "bold"),
+        )
         self.entry_var = tk.StringVar()
         self.entry = tk.Entry(
             frame, textvariable=self.entry_var, bg="#1E293B", fg="#F8FAFC", insertbackground="#F8FAFC",
@@ -1294,6 +1535,35 @@ class TopBar:
                 self._placeholder_visible = False
         except tk.TclError:
             pass
+
+    def refresh_voice_controls(self) -> None:
+        enabled = bool(self.app.voice_input_enabled.get())
+        try:
+            if enabled:
+                if not self.mic_btn.winfo_manager():
+                    self.mic_btn.pack(side="right", padx=(0, 4), before=self.go_btn)
+            elif self.mic_btn.winfo_manager():
+                self.mic_btn.pack_forget()
+            self.set_voice_state(getattr(self.app, "_voice_state", "idle"))
+        except tk.TclError:
+            pass
+
+    def set_voice_state(self, state: str) -> None:
+        try:
+            if state == "recording":
+                self.mic_btn.configure(text="停止", bg=RED, fg="#FFFFFF", activebackground="#B91C1C",
+                                       activeforeground="#FFFFFF", state="normal")
+                self.placeholder_label.configure(text="正在听，请说话，再点一次结束…")
+            elif state == "recognizing":
+                self.mic_btn.configure(text="识别中", bg="#334155", fg="#94A3B8", state="disabled")
+                self.placeholder_label.configure(text="正在识别语音…")
+            else:
+                self.mic_btn.configure(text="语音", bg="#1E293B", fg="#CBD5E1", activebackground="#334155",
+                                       activeforeground="#F8FAFC", state="normal")
+                self.placeholder_label.configure(text=self.PLACEHOLDER)
+        except tk.TclError:
+            pass
+        self._sync_placeholder()
 
     def _submit(self, _event=None) -> str:
         if self.app.session_active:
