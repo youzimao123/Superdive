@@ -128,8 +128,9 @@ class SuperdiveApp:
         self.stop_event: threading.Event | None = None
         self.kill_switch: KillSwitch | None = None
         self.sampler: ScreenSampler | None = None
-        self.bar: tk.Toplevel | None = None
-        self.bar_status: tk.StringVar | None = None
+        self.topbar: TopBar | None = None
+        self._main_was_visible = True
+        self._last_step_summary = ""
         self.current_log: Path | None = None
         self.last_result: LoopResult | None = None
 
@@ -137,6 +138,8 @@ class SuperdiveApp:
         self._build_ui()
         self._refresh_model_status()
         self._on_mode_toggle()
+        self.topbar = TopBar(self)
+        self.topbar.refresh_mode()
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         self.root.after(80, self._poll_events)
 
@@ -257,6 +260,9 @@ class SuperdiveApp:
         tk.Button(log_head, text="打开日志文件夹", command=self._open_logs, bg=BG, fg=PRIMARY, activebackground=BG,
                   activeforeground=PRIMARY_DARK, relief="flat", bd=0, highlightthickness=0, cursor="hand2",
                   font=self._f(11)).pack(side="right")
+        tk.Button(log_head, text="收起主窗口", command=self.hide_main_window, bg=BG, fg=PRIMARY, activebackground=BG,
+                  activeforeground=PRIMARY_DARK, relief="flat", bd=0, highlightthickness=0, cursor="hand2",
+                  font=self._f(11)).pack(side="right", padx=(0, 12))
         log_card = tk.Frame(right, bg=CARD, highlightbackground=LINE, highlightthickness=1)
         log_card.pack(fill="both", expand=True, pady=(6, 0))
         self.log_text = tk.Text(log_card, height=6, wrap="word", bg=CARD, fg="#475569", relief="flat", bd=0,
@@ -311,6 +317,8 @@ class SuperdiveApp:
                 self.model_dot.create_oval(2, 2, 12, 12, fill=AMBER, outline="")
                 self.model_title.set("真实模型尚未配置")
                 self.model_sub.set("点「模型设置」填写 Base URL、模型名和 API Key，或切回离线演示")
+        if self.topbar is not None:
+            self.topbar.refresh_mode()
 
     def _on_mode_toggle(self) -> None:
         preview = self.preview_only.get()
@@ -324,6 +332,8 @@ class SuperdiveApp:
             self.mode_desc.config(text="未勾选：开始后 Superdive 会真的移动鼠标、敲键盘。开始前会再确认；连按两次 Esc 可急停。")
             if not self.session_active:
                 self.run_button.configure(bg=RED, activebackground="#B91C1C")
+        if self.topbar is not None:
+            self.topbar.refresh_mode()
 
     def _button_hover_on(self, _event=None) -> None:
         if self.session_active:
@@ -420,7 +430,7 @@ class SuperdiveApp:
         dlg.bind("<Escape>", lambda _e: dlg.destroy())
 
     # ------------------------------------------------------------------ runs
-    def _make_planner(self) -> Any | None:
+    def _make_planner(self, parent: tk.Misc | None = None) -> Any | None:
         if self.planner_mode.get() == "mock":
             return MockPlanner()
         api_key = os.environ.get("SUPERDIVE_API_KEY", "").strip()
@@ -428,7 +438,8 @@ class SuperdiveApp:
         base = os.environ.get("SUPERDIVE_BASE_URL", "https://api.openai.com/v1").strip() or "https://api.openai.com/v1"
         if not api_key or not model:
             if messagebox.askyesno("还没有配置真实模型", "现在没有可用的模型名或 API Key。\n要打开「模型设置」填写吗？",
-                                   parent=self.root):
+                                   parent=parent or self.root):
+                self.show_main_window()
                 self.open_settings()
             return None
         return OpenAICompatiblePlanner(base_url=base, model=model, api_key=api_key, timeout=60.0)
@@ -442,10 +453,19 @@ class SuperdiveApp:
                                 parent=self.root)
             self.task_text.focus_set()
             return
-        planner = self._make_planner()
+        self.start_task(task, bool(self.preview_only.get()), parent=self.root)
+
+    def start_task_from_bar(self, task: str, preview: bool) -> bool:
+        parent = self.topbar.win if self.topbar is not None else self.root
+        return self.start_task(task, preview, parent=parent)
+
+    def start_task(self, task: str, preview: bool, *, parent: tk.Misc | None = None) -> bool:
+        if self.session_active:
+            return False
+        parent = parent or self.root
+        planner = self._make_planner(parent)
         if planner is None:
-            return
-        preview = bool(self.preview_only.get())
+            return False
         if not preview:
             ok = messagebox.askyesno(
                 "确认真实操作",
@@ -454,13 +474,36 @@ class SuperdiveApp:
                 "• 连按两次 Esc 可以急停。\n"
                 "• 不要用它操作付款、密码、删除、私信等敏感内容。\n\n"
                 "确定要放开操作吗？",
-                icon="warning", parent=self.root,
+                icon="warning", parent=parent,
             )
             if not ok:
-                return
+                return False
         self._start_session(task, planner, preview)
+        return True
+
+    def toggle_preview_from_bar(self) -> None:
+        if self.session_active:
+            return
+        self.preview_only.set(not self.preview_only.get())
+        self._on_mode_toggle()
+
+    def show_main_window(self) -> None:
+        try:
+            self.root.deiconify()
+            self.root.lift()
+            self.root.focus_force()
+        except tk.TclError:
+            pass
+
+    def hide_main_window(self) -> None:
+        try:
+            self.root.withdraw()
+        except tk.TclError:
+            pass
 
     def _start_session(self, task: str, planner: Any, preview: bool) -> None:
+        self._main_was_visible = bool(self.root.winfo_viewable())
+        self._last_step_summary = ""
         self.session_active = True
         self.last_result = None
         self.run_button.configure(state="disabled", bg="#93C5FD" if preview else "#FCA5A5", cursor="arrow")
@@ -484,8 +527,10 @@ class SuperdiveApp:
             self.kill_switch = KillSwitch()
             self.kill_switch.start()
             self.stop_event = self.kill_switch.stop_event
-        self._show_bar(planner, preview)
-        self.root.withdraw()
+        if self.topbar is not None:
+            self.topbar.begin_run(planner.name, preview)
+        if self._main_was_visible:
+            self.root.withdraw()
         worker = threading.Thread(target=self._worker, args=(task, planner, preview), daemon=True, name="superdive-gui-worker")
         worker.start()
 
@@ -504,36 +549,11 @@ class SuperdiveApp:
         except Exception as exc:  # surface in the UI; never crash the worker thread silently
             self._q.put(("error", exc))
 
-    def _show_bar(self, planner: Any, preview: bool) -> None:
-        bar = tk.Toplevel(self.root)
-        bar.overrideredirect(True)
-        bar.attributes("-topmost", True)
-        bar.configure(bg=DARK)
-        width, height = 860, 86
-        screen_w = bar.winfo_screenwidth()
-        bar.geometry("%dx%d+%d+%d" % (width, height, max(0, (screen_w - width) // 2), 18))
-        self.bar = bar
-        self.bar_status = tk.StringVar(value="正在观察屏幕…")
-        top = tk.Frame(bar, bg=DARK)
-        top.pack(fill="x", padx=20, pady=(12, 0))
-        dot = tk.Canvas(top, width=12, height=12, bg=DARK, highlightthickness=0)
-        dot.pack(side="left", padx=(0, 9))
-        dot.create_oval(2, 2, 10, 10, fill="#22C55E", outline="")
-        mode_text = "仅预览" if preview else "执行中"
-        tk.Label(top, text="Superdive · 主屏幕 · %s · %s" % (planner.name, mode_text), bg=DARK, fg="#F8FAFC",
-                 font=self._f(13, "bold")).pack(side="left")
-        stop_btn = tk.Button(top, text="停止  Esc×2", command=self.stop_session, bg="#EF4444", fg="#FFFFFF",
-                             activebackground="#DC2626", activeforeground="#FFFFFF", relief="flat", bd=0,
-                             padx=12, pady=2, cursor="hand2", font=self._f(11, "bold"))
-        stop_btn.pack(side="right")
-        tk.Label(bar, textvariable=self.bar_status, bg=DARK, fg="#94A3B8", font=self._f(12), anchor="w").pack(
-            fill="x", padx=20, pady=(6, 0))
-
     def stop_session(self) -> None:
         if self.session_active and self.stop_event is not None:
             self.stop_event.set()
-            if self.bar_status is not None:
-                self.bar_status.set("正在停止…（等当前模型调用返回）")
+            if self.topbar is not None:
+                self.topbar.set_status("正在停止…（等当前模型调用返回）")
 
     # --------------------------------------------------------------- events
     def _poll_events(self) -> None:
@@ -560,16 +580,18 @@ class SuperdiveApp:
         frame = event.get("frame")
         if error and event.get("action_raw") is None:
             line = "[%02d] 模型错误：%s" % (step, error)
-            if self.bar_status is not None:
-                self.bar_status.set(_shorten("模型错误：" + str(error), 95))
+            self._last_step_summary = "模型错误：" + str(error)
+            if self.topbar is not None:
+                self.topbar.set_status(_shorten("模型错误：" + str(error), 95))
         else:
             thought = str(action.get("thought", "")) if isinstance(action, dict) else ""
             line = "[%02d] %s  →  %s" % (step, _action_summary(action), event.get("result", ""))
             if thought:
                 line += "   （%s）" % _shorten(thought, 70)
-            if self.bar_status is not None:
-                self.bar_status.set(_shorten("第 %d 步 · %s · %s" % (step, _action_summary(action),
-                                                                    thought or event.get("result", "")), 100))
+            self._last_step_summary = "第 %d 步 · %s · %s" % (
+                step, _action_summary(action), thought or event.get("result", ""))
+            if self.topbar is not None:
+                self.topbar.set_status(_shorten(self._last_step_summary, 100))
         self._append_output(line + "\n")
         if self.current_log is not None:
             record = {
@@ -599,49 +621,59 @@ class SuperdiveApp:
             except Exception:
                 pass
             self.kill_switch = None
-        if self.bar is not None:
-            try:
-                self.bar.destroy()
-            except Exception:
-                pass
-            self.bar = None
-            self.bar_status = None
         self.session_active = False
         self.stop_event = None
         self.run_button.configure(state="normal", cursor="hand2")
         self.settings_button.configure(state="normal")
         self._on_mode_toggle()
         try:
-            self.root.deiconify()
-            self.root.lift()
+            if self._main_was_visible:
+                self.root.deiconify()
+                self.root.lift()
         except tk.TclError:
             pass
 
     def _finish_session(self, result: LoopResult) -> None:
         self.last_result = result
         self._cleanup_session()
+        bar_text = ""
+        bar_ok = True
         if result.status == "done":
             self._append_output("\n完成（%d 步，%.1fs）：%s\n" % (result.steps, result.elapsed, result.message))
+            bar_text = "完成：%s" % _shorten(result.message, 78)
         elif result.status == "preview":
             self._append_output("\n预览结束：没有执行任何鼠标或键盘动作。\n")
             if result.message and result.message not in ("这是模型建议的下一步；加 --live 才会真正执行。",):
                 self._append_output(result.message + "\n")
+            bar_text = "预览：%s" % (self._last_step_summary or "已完成（未执行任何操作）")
         elif result.status == "stopped":
             self._append_output("\n已急停（%d 步）。\n" % result.steps)
+            bar_text = "已急停（%d 步）" % result.steps
         elif result.status == "timeout":
             self._append_output("\n超时停止（%d 步）：%s\n" % (result.steps, result.message))
+            bar_text = "超时：%s" % _shorten(result.message, 78)
+            bar_ok = False
         elif result.status == "max_steps":
             self._append_output("\n达到最大步数（%d 步）。\n" % result.steps)
+            bar_text = "达到最大步数（%d 步）" % result.steps
+            bar_ok = False
         else:
             self._append_output("\n出错：%s\n" % result.message)
             if "模型调用失败" in result.message:
                 self._append_output("请检查模型设置中的 Base URL、模型名和 API Key。\n")
+            bar_text = "出错：%s" % _shorten(result.message, 78)
+            bar_ok = False
         if self.current_log is not None:
             self._append_output("日志：%s\n" % self.current_log)
+        if self.topbar is not None:
+            self.topbar.show_result(bar_text or "任务结束", ok=bar_ok)
 
     def _finish_error(self, exc: Exception) -> None:
         self._cleanup_session()
-        self._append_output("\n运行失败：%s: %s\n" % (type(exc).__name__, exc))
+        message = "运行失败：%s: %s" % (type(exc).__name__, exc)
+        self._append_output("\n" + message + "\n")
+        if self.topbar is not None:
+            self.topbar.show_result(_shorten(message, 80), ok=False)
 
     def _append_output(self, text: str) -> None:
         try:
@@ -662,8 +694,12 @@ class SuperdiveApp:
             pass
 
     def _on_close(self) -> None:
+        self.hide_main_window()
+
+    def quit_app(self) -> None:
+        parent = self.topbar.win if self.topbar is not None else self.root
         if self.session_active:
-            if not messagebox.askokcancel("正在运行", "任务还在运行。停止并退出吗？", parent=self.root):
+            if not messagebox.askokcancel("正在运行", "任务还在运行。停止并退出吗？", parent=parent):
                 return
             if self.stop_event is not None:
                 self.stop_event.set()
@@ -674,7 +710,207 @@ class SuperdiveApp:
                 self.kill_switch.stop()
         except Exception:
             pass
-        self.root.destroy()
+        try:
+            if self.topbar is not None:
+                self.topbar.destroy()
+        except Exception:
+            pass
+        try:
+            self.root.destroy()
+        except tk.TclError:
+            pass
+
+
+class TopBar:
+    """A persistent, always-on-top command bar shaped like the official Skydive floating pill."""
+
+    WIDTH = 940
+    HEIGHT = 58
+    PLACEHOLDER = "输入任务，例如：打开记事本输入 hello…"
+
+    def __init__(self, app: SuperdiveApp) -> None:
+        self.app = app
+        self.win = tk.Toplevel(app.root)
+        self.win.overrideredirect(True)
+        self.win.attributes("-topmost", True)
+        self.win.configure(bg=DARK)
+        screen_w = self.win.winfo_screenwidth()
+        self.win.geometry("%dx%d+%d+%d" % (self.WIDTH, self.HEIGHT, max(0, (screen_w - self.WIDTH) // 2), 14))
+        self._icon = ImageTk.PhotoImage(_make_icon(26))
+        self._placeholder_active = True
+        self._build_idle()
+        self._build_running()
+        self._build_result()
+        self.show_idle(focus=False)
+        self.win.lift()
+
+    def _flat_button(self, parent: tk.Misc, text: str, command: Any, *, fg: str = "#94A3B8",
+                     bg: str = DARK, pad: int = 8, bold: bool = False) -> tk.Button:
+        return tk.Button(
+            parent, text=text, command=command, bg=bg, fg=fg, activebackground="#1E293B",
+            activeforeground="#F8FAFC", relief="flat", bd=0, highlightthickness=0, padx=pad, pady=4,
+            cursor="hand2", font=self.app._f(11, "bold" if bold else "normal"),
+        )
+
+    def _build_idle(self) -> None:
+        frame = tk.Frame(self.win, bg=DARK)
+        self.idle_frame = frame
+        tk.Label(frame, image=self._icon, bg=DARK).pack(side="left", padx=(14, 10))
+        self.mode_btn = tk.Button(
+            frame, text="mock · 预览 ▾", command=self.app.toggle_preview_from_bar, bg="#1E293B",
+            fg="#CBD5E1", activebackground="#334155", activeforeground="#F8FAFC", relief="flat", bd=0,
+            highlightthickness=0, padx=10, pady=5, cursor="hand2", font=self.app._f(11, "bold"),
+        )
+        self.mode_btn.pack(side="left")
+        self._flat_button(frame, "退出", self.app.quit_app, pad=8).pack(side="right", padx=(0, 10))
+        self._flat_button(frame, "展开", self.app.show_main_window, pad=8).pack(side="right")
+        self.go_btn = tk.Button(
+            frame, text="预览", command=self._submit, bg=PRIMARY, fg="#FFFFFF", activebackground=PRIMARY_DARK,
+            activeforeground="#FFFFFF", relief="flat", bd=0, highlightthickness=0, padx=14, pady=4,
+            cursor="hand2", font=self.app._f(11, "bold"),
+        )
+        self.go_btn.pack(side="right", padx=(0, 6))
+        self.entry_var = tk.StringVar()
+        self.entry = tk.Entry(
+            frame, textvariable=self.entry_var, bg="#1E293B", fg="#F8FAFC", insertbackground="#F8FAFC",
+            relief="flat", bd=0, highlightthickness=0, font=self.app._f(13), width=16,
+        )
+        self.entry.pack(side="left", fill="x", expand=True, padx=(10, 8), ipady=6)
+        self.entry.bind("<Return>", self._submit)
+        self.entry.bind("<FocusIn>", self._entry_focus_in)
+        self.entry.bind("<FocusOut>", self._entry_focus_out)
+        self._set_placeholder()
+
+    def _build_running(self) -> None:
+        frame = tk.Frame(self.win, bg=DARK)
+        self.run_frame = frame
+        dot = tk.Canvas(frame, width=12, height=12, bg=DARK, highlightthickness=0)
+        dot.pack(side="left", padx=(16, 9))
+        dot.create_oval(2, 2, 10, 10, fill="#22C55E", outline="")
+        self.run_title_var = tk.StringVar(value="")
+        tk.Label(frame, textvariable=self.run_title_var, bg=DARK, fg="#F8FAFC",
+                 font=self.app._f(12, "bold")).pack(side="left")
+        self._flat_button(frame, "退出", self.app.quit_app, pad=8).pack(side="right", padx=(0, 10))
+        tk.Button(
+            frame, text="停止  Esc×2", command=self.app.stop_session, bg="#EF4444", fg="#FFFFFF",
+            activebackground="#DC2626", activeforeground="#FFFFFF", relief="flat", bd=0, highlightthickness=0,
+            padx=12, pady=3, cursor="hand2", font=self.app._f(11, "bold"),
+        ).pack(side="right", padx=(0, 6))
+        self.run_status_var = tk.StringVar(value="正在观察屏幕…")
+        tk.Label(frame, textvariable=self.run_status_var, bg=DARK, fg="#94A3B8", anchor="w",
+                 font=self.app._f(12)).pack(side="left", fill="x", expand=True, padx=(14, 8))
+
+    def _build_result(self) -> None:
+        frame = tk.Frame(self.win, bg=DARK)
+        self.result_frame = frame
+        self.result_dot = tk.Canvas(frame, width=12, height=12, bg=DARK, highlightthickness=0)
+        self.result_dot.pack(side="left", padx=(16, 9))
+        self._result_oval = self.result_dot.create_oval(2, 2, 10, 10, fill="#22C55E", outline="")
+        self.result_var = tk.StringVar(value="")
+        tk.Label(frame, textvariable=self.result_var, bg=DARK, fg="#F8FAFC", anchor="w",
+                 font=self.app._f(12)).pack(side="left", fill="x", expand=True, padx=(0, 8))
+        self._flat_button(frame, "退出", self.app.quit_app, pad=8).pack(side="right", padx=(0, 10))
+        self._flat_button(frame, "展开", self.app.show_main_window, pad=8).pack(side="right")
+        self.continue_btn = tk.Button(
+            frame, text="继续", command=self._continue, bg="#1E293B", fg="#E2E8F0", activebackground="#334155",
+            activeforeground="#FFFFFF", relief="flat", bd=0, highlightthickness=0, padx=12, pady=4,
+            cursor="hand2", font=self.app._f(11, "bold"),
+        )
+        self.continue_btn.pack(side="right", padx=(0, 6))
+
+    def _show_frame(self, frame: tk.Frame) -> None:
+        for candidate in (self.idle_frame, self.run_frame, self.result_frame):
+            if candidate is not frame:
+                candidate.pack_forget()
+        frame.pack(fill="both", expand=True)
+
+    # ----------------------------------------------------------- placeholder
+    def _set_placeholder(self) -> None:
+        self.entry_var.set(self.PLACEHOLDER)
+        self.entry.configure(fg="#64748B")
+        self._placeholder_active = True
+
+    def _entry_focus_in(self, _event=None) -> None:
+        if self._placeholder_active:
+            self.entry_var.set("")
+            self.entry.configure(fg="#F8FAFC")
+            self._placeholder_active = False
+
+    def _entry_focus_out(self, _event=None) -> None:
+        if not self.entry_var.get().strip():
+            self._set_placeholder()
+
+    def _task_text(self) -> str:
+        return "" if self._placeholder_active else self.entry_var.get().strip()
+
+    def _submit(self, _event=None) -> str:
+        if self.app.session_active:
+            return "break"
+        task = self._task_text()
+        if not task:
+            self.win.bell()
+            self.entry.focus_set()
+            return "break"
+        self.app.start_task_from_bar(task, bool(self.app.preview_only.get()))
+        return "break"
+
+    # --------------------------------------------------------------- states
+    def _model_label(self, planner_name: str | None = None) -> str:
+        if planner_name is None:
+            if self.app.planner_mode.get() == "mock":
+                return "mock"
+            model = os.environ.get("SUPERDIVE_MODEL", "").strip()
+            return _shorten(model or "未配置", 22)
+        if planner_name == "mock":
+            return "mock"
+        if ":" in planner_name:
+            planner_name = planner_name.split(":", 1)[1]
+        return _shorten(planner_name or "模型", 22)
+
+    def refresh_mode(self) -> None:
+        preview = bool(self.app.preview_only.get())
+        self.mode_btn.configure(text="%s · %s ▾" % (self._model_label(), "预览" if preview else "执行"))
+        if preview:
+            self.go_btn.configure(text="预览", bg=PRIMARY, activebackground=PRIMARY_DARK)
+        else:
+            self.go_btn.configure(text="执行", bg=RED, activebackground="#B91C1C")
+
+    def begin_run(self, planner_name: str, preview: bool) -> None:
+        self.run_title_var.set("Superdive · %s · %s" % (self._model_label(planner_name),
+                                                       "仅预览" if preview else "执行中"))
+        self.run_status_var.set("正在观察屏幕…")
+        self._show_frame(self.run_frame)
+        self.win.lift()
+
+    def set_status(self, text: str) -> None:
+        self.run_status_var.set(text)
+
+    def show_result(self, text: str, ok: bool = True) -> None:
+        self.result_var.set(_shorten(text, 72))
+        self.result_dot.itemconfigure(self._result_oval, fill="#22C55E" if ok else "#F87171")
+        self._show_frame(self.result_frame)
+        self.win.lift()
+
+    def show_idle(self, focus: bool = False) -> None:
+        self._show_frame(self.idle_frame)
+        self.refresh_mode()
+        if focus:
+            try:
+                self.entry.focus_force()
+                self.entry.icursor("end")
+            except tk.TclError:
+                pass
+
+    def _continue(self) -> None:
+        self.entry_var.set("")
+        self._set_placeholder()
+        self.show_idle(focus=True)
+
+    def destroy(self) -> None:
+        try:
+            self.win.destroy()
+        except tk.TclError:
+            pass
 
 
 def main() -> int:

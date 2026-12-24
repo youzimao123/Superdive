@@ -57,6 +57,10 @@ def main() -> int:
     out = ROOT / "runs"
     out.mkdir(exist_ok=True)
     results = {}
+    tb = app.topbar
+    results["topbar_exists"] = tb is not None
+    if tb is not None:
+        grab(tb.win, out / "gui-smoke-topbar.png")
 
     # 1) Preview with the offline mock planner.
     app.planner_mode.set("mock")
@@ -76,39 +80,40 @@ def main() -> int:
     results["preview_log"] = app.log_text.get("1.0", "end-1c").strip()
     grab(root, out / "gui-smoke-preview.png")
 
-    # 2) Live run with a slow mock planner: capture the floating status bar while it is up.
+    # 2) Live run submitted from the persistent top bar (slow mock planner for screenshots).
     original_ask = gui.messagebox.askyesno
     gui.messagebox.askyesno = lambda *a, **k: True
-    app._make_planner = lambda: SlowMockPlanner()
+    app._make_planner = lambda *a, **k: SlowMockPlanner()
     app.preview_only.set(False)
     app._on_mode_toggle()
-    app.task_text.delete("1.0", "end")
-    app.task_text.insert("1.0", "GUI 自测：只等待，不输入")
-    app._placeholder_on = False
-    app.on_run()
+    tb.show_idle()
+    tb._placeholder_active = False
+    tb.entry_var.set("GUI 自测：只等待，不输入")
+    tb.entry.configure(fg="#F8FAFC")
+    tb._submit()
     root.update()
     captured_bar = False
     deadline = time.time() + 15
     while app.session_active and time.time() < deadline:
         root.update()
-        if app.bar is not None and not captured_bar:
+        if app.session_active and not captured_bar:
             time.sleep(0.25)
             root.update()
-            if app.bar is not None:
-                grab(app.bar, out / "gui-smoke-bar.png")
-                captured_bar = True
+            grab(tb.win, out / "gui-smoke-topbar-running.png")
+            captured_bar = True
         time.sleep(0.03)
     root.update()
     gui.messagebox.askyesno = original_ask
     results["live_status"] = app.last_result.status if app.last_result else None
     results["live_captured_bar"] = captured_bar
     results["live_log"] = app.log_text.get("1.0", "end-1c").strip()
+    grab(tb.win, out / "gui-smoke-topbar-result.png")
     grab(root, out / "gui-smoke-live-result.png")
 
     # 3) Settings dialog opens and closes cleanly.
     app.open_settings()
     pump(root, 0.6)
-    dialogs = [w for w in root.winfo_children() if isinstance(w, tk.Toplevel)]
+    dialogs = [w for w in root.winfo_children() if isinstance(w, tk.Toplevel) and w is not tb.win]
     results["settings_dialogs"] = len(dialogs)
     if dialogs:
         grab(dialogs[0], out / "gui-smoke-settings.png")
@@ -117,6 +122,7 @@ def main() -> int:
 
     print("PREVIEW:", results["preview_status"])
     print("LIVE:", results["live_status"], "bar_captured=", captured_bar)
+    print("TOPBAR:", results["topbar_exists"])
     print("SETTINGS_DIALOGS:", results["settings_dialogs"])
     print("--- preview log ---")
     print(results["preview_log"])
@@ -124,6 +130,7 @@ def main() -> int:
     print(results["live_log"])
     ok = (
         results["preview_status"] == "preview"
+        and results["topbar_exists"]
         and results["live_status"] == "done"
         and captured_bar
         and results["settings_dialogs"] == 1
