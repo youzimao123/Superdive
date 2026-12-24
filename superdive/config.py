@@ -3,7 +3,41 @@
 from __future__ import annotations
 
 import os
+from dataclasses import dataclass
 from pathlib import Path
+
+
+DEFAULT_REALTIME_MODEL = "qwen3.8-omni-flash-realtime"
+DEFAULT_REALTIME_REGION = "cn-beijing"
+
+
+def env_text(name: str, default: str = "") -> str:
+    """Read a stripped environment string, falling back when it is empty."""
+
+    return os.environ.get(name, "").strip() or default
+
+
+@dataclass(frozen=True)
+class RealtimeConfig:
+    """Immutable snapshot of the Qwen realtime settings in the environment."""
+
+    model: str
+    workspace: str
+    region: str
+    api_key: str
+
+    @classmethod
+    def from_env(cls) -> "RealtimeConfig":
+        return cls(
+            model=env_text("SUPERDIVE_REALTIME_MODEL", DEFAULT_REALTIME_MODEL),
+            workspace=env_text("SUPERDIVE_REALTIME_WORKSPACE"),
+            region=env_text("SUPERDIVE_REALTIME_REGION", DEFAULT_REALTIME_REGION),
+            api_key=env_text("SUPERDIVE_REALTIME_API_KEY"),
+        )
+
+    @property
+    def configured(self) -> bool:
+        return bool(self.api_key)
 
 
 def load_dotenv(path: str | Path) -> None:

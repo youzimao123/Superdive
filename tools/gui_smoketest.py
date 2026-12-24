@@ -21,8 +21,8 @@ except Exception:
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-import superdive.gui as gui
-from superdive.capture import enable_dpi_awareness
+import superdive.gui as gui  # noqa: E402  (sys.path is set above)
+from superdive.capture import enable_dpi_awareness  # noqa: E402
 
 
 class SlowMockPlanner:

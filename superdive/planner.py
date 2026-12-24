@@ -179,7 +179,6 @@ class OpenAICompatiblePlanner:
         self._stream_fallback = False
         self._client_obj: httpx.Client | None = None
         self.name = f"openai-compatible:{model}"
-        self.last_text: str | None = None
         self.last_usage: dict[str, Any] | None = None
         self.last_timing: dict[str, Any] = {}
         self.last_stream: bool | None = None
@@ -293,7 +292,6 @@ class OpenAICompatiblePlanner:
         self.last_usage = data.get("usage") if isinstance(data, dict) else None
         timing["complete_seconds"] = round(time.monotonic() - started, 3)
         text = self._extract_reply(data)
-        self.last_text = text
         return parse_plan(text), timing
 
     def _stream_request(self, body: dict[str, Any], headers: dict[str, str],
@@ -345,7 +343,6 @@ class OpenAICompatiblePlanner:
                     except PlannerError as exc:
                         raise _StreamFallback(str(exc)[:180]) from exc
                     self.last_usage = data.get("usage") if isinstance(data, dict) else None
-                    self.last_text = text
                     timing["fallback_json"] = True
                     timing["mode"] = "json-fallback"
                     timing["complete_seconds"] = round(time.monotonic() - started, 3)
@@ -443,12 +440,10 @@ class OpenAICompatiblePlanner:
         if "first_token_seconds" not in timing:
             timing["first_token_seconds"] = round(time.monotonic() - started, 3)
         timing["complete_seconds"] = round(time.monotonic() - started, 3)
-        self.last_text = text
         return result, text, timing, bool(saw_sse)
 
     def plan(self, task: str, frame: Frame, history: list[dict[str, Any]], *, dry_run: bool = False) -> dict[str, Any]:
         started = time.monotonic()
-        self.last_text = None
         self.last_usage = None
         self.last_timing = {}
         host = (urlsplit(self.base_url).hostname or "").lower()

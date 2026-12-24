@@ -26,9 +26,9 @@ except Exception:
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from superdive.capture import Frame, capture_once, enable_dpi_awareness
-from superdive.config import load_dotenv
-from superdive.planner import OpenAICompatiblePlanner
+from superdive.capture import Frame, capture_once, enable_dpi_awareness  # noqa: E402
+from superdive.config import load_dotenv  # noqa: E402
+from superdive.planner import OpenAICompatiblePlanner  # noqa: E402
 
 
 def frame_at_width(frame: Frame, width: int, quality: int = 78) -> Frame:

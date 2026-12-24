@@ -11,7 +11,6 @@ from typing import Any, Callable
 MOD_ALT = 0x0001
 MOD_CONTROL = 0x0002
 MOD_SHIFT = 0x0004
-MOD_WIN = 0x0008
 MOD_NOREPEAT = 0x4000
 WM_HOTKEY = 0x0312
 WM_QUIT = 0x0012
@@ -52,7 +51,6 @@ class SingleInstance:
         self._event: int | None = None
         self._stop = threading.Event()
         self._watcher: threading.Thread | None = None
-        self.error: int | None = None
 
     def _kernel32(self) -> Any:
         kernel32 = ctypes.windll.kernel32
@@ -95,17 +93,14 @@ class SingleInstance:
         mutex = kernel32.CreateMutexW(None, False, self.mutex_name)
         error = int(kernel32.GetLastError())
         if not mutex:
-            self.error = error
             self._close_handles()
             return False
         if error == self.ERROR_ALREADY_EXISTS:
-            self.error = error
             kernel32.CloseHandle(mutex)
             self._signal_existing()
             self._close_handles()
             return False
         self._mutex = int(mutex)
-        self.error = 0
         return True
 
     def start_summon_watcher(self, callback: Callable[[], None]) -> None:
@@ -177,7 +172,7 @@ class HotkeyListener:
         self.callback = callback
         self.combos = combos or self.DEFAULT_COMBOS
         self.label: str | None = None
-        self.error: int | None = None
+        self.last_error: str | None = None
         self._thread: threading.Thread | None = None
         self._thread_id: int | None = None
         self._ready = threading.Event()
@@ -206,7 +201,6 @@ class HotkeyListener:
                     self.label = label
                     break
             else:
-                self.error = int(kernel32.GetLastError())
                 self._ready.set()
                 return
             self._ready.set()
@@ -219,7 +213,6 @@ class HotkeyListener:
                         pass
             user32.UnregisterHotKey(None, HOTKEY_ID)
         except Exception as exc:  # keep the GUI usable without a global shortcut
-            self.error = -1
             self.last_error = "%s: %s" % (type(exc).__name__, exc)
             self._ready.set()
 
@@ -259,12 +252,9 @@ class TrayIcon:
         hotkey_label: str | None = None,
     ) -> None:
         self.icon: Any = None
-        self.error: str | None = None
-        self._pystray: Any = None
         try:
             import pystray
-        except Exception as exc:
-            self.error = "%s: %s" % (type(exc).__name__, exc)
+        except Exception:
             return
 
         def wrap(callback: Callable[[], None]):
@@ -285,7 +275,6 @@ class TrayIcon:
             pystray.Menu.SEPARATOR,
             pystray.MenuItem("退出 Superdive", wrap(on_quit)),
         )
-        self._pystray = pystray
         self.icon = pystray.Icon("superdive", image, title, menu)
 
     @property
@@ -297,8 +286,7 @@ class TrayIcon:
             return
         try:
             self.icon.run_detached()
-        except Exception as exc:
-            self.error = "%s: %s" % (type(exc).__name__, exc)
+        except Exception:
             self.icon = None
 
     def stop(self) -> None:

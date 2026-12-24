@@ -20,12 +20,18 @@ from PIL import Image, ImageDraw, ImageFilter, ImageOps, ImageTk
 from . import __version__
 from .actions import ActionError, WindowsExecutor, scale_point
 from .capture import ScreenSampler, enable_dpi_awareness
-from .config import load_dotenv, update_dotenv
+from .config import (
+    DEFAULT_REALTIME_MODEL,
+    DEFAULT_REALTIME_REGION,
+    RealtimeConfig,
+    load_dotenv,
+    update_dotenv,
+)
 from .desktop import HotkeyListener, SingleInstance, TrayIcon
 from .loop import LoopResult, run_task
 from .overlay import ObservationOverlay
 from .planner import MockPlanner, OpenAICompatiblePlanner
-from .realtime import DEFAULT_REALTIME_MODEL, DEFAULT_REALTIME_REGION, QwenRealtimePlanner
+from .realtime import QwenRealtimePlanner
 from .safety import KillSwitch
 from .voice import (
     MAX_RECORD_SECONDS,
@@ -211,8 +217,8 @@ class SuperdiveApp:
         saved = os.environ.get("SUPERDIVE_PLANNER", "").strip().lower()
         if saved in ("mock", "openai", "qwen_realtime"):
             return saved
-        if (os.environ.get("SUPERDIVE_REALTIME_API_KEY", "").strip()
-                and os.environ.get("SUPERDIVE_REALTIME_WORKSPACE", "").strip()):
+        realtime = RealtimeConfig.from_env()
+        if realtime.configured and realtime.workspace:
             return "qwen_realtime"
         if os.environ.get("SUPERDIVE_API_KEY", "").strip() and os.environ.get("SUPERDIVE_MODEL", "").strip():
             return "openai"
@@ -433,8 +439,7 @@ class SuperdiveApp:
         if self.session_active or self._starting_session:
             self._append_output("任务运行中不能录语音；任务结束后再试。\n")
             return
-        api_key = (os.environ.get("SUPERDIVE_REALTIME_API_KEY", "").strip()
-                   or os.environ.get("DASHSCOPE_API_KEY", "").strip())
+        api_key = RealtimeConfig.from_env().api_key or os.environ.get("DASHSCOPE_API_KEY", "").strip()
         if not api_key:
             messagebox.showwarning(
                 "语音输入尚未配置",
@@ -502,12 +507,12 @@ class SuperdiveApp:
 
     def _voice_worker(self, wav: bytes) -> None:
         try:
+            realtime = RealtimeConfig.from_env()
             text = transcribe_wav(
                 wav,
-                api_key=(os.environ.get("SUPERDIVE_REALTIME_API_KEY", "").strip()
-                         or os.environ.get("DASHSCOPE_API_KEY", "").strip()),
-                workspace=os.environ.get("SUPERDIVE_REALTIME_WORKSPACE", "").strip(),
-                region=os.environ.get("SUPERDIVE_REALTIME_REGION", DEFAULT_REALTIME_REGION).strip() or DEFAULT_REALTIME_REGION,
+                api_key=realtime.api_key or os.environ.get("DASHSCOPE_API_KEY", "").strip(),
+                workspace=realtime.workspace,
+                region=realtime.region,
                 timeout=60.0,
             )
             self._q.put(("voice", ("ok", text)))
@@ -562,14 +567,14 @@ class SuperdiveApp:
             self.model_title.set("离线演示模型（mock）")
             self.model_sub.set("不联网、不计费；点右侧「模型设置」可接真实的视觉模型")
         elif self.planner_mode.get() == "qwen_realtime":
-            model = os.environ.get("SUPERDIVE_REALTIME_MODEL", DEFAULT_REALTIME_MODEL).strip() or DEFAULT_REALTIME_MODEL
-            key = os.environ.get("SUPERDIVE_REALTIME_API_KEY", "").strip()
-            workspace = os.environ.get("SUPERDIVE_REALTIME_WORKSPACE", "").strip()
-            region = os.environ.get("SUPERDIVE_REALTIME_REGION", DEFAULT_REALTIME_REGION).strip() or DEFAULT_REALTIME_REGION
+            realtime = RealtimeConfig.from_env()
+            model, key, workspace, region = (
+                realtime.model, realtime.api_key, realtime.workspace, realtime.region,
+            )
             if model and key:
                 self.model_dot.create_oval(2, 2, 12, 12, fill=GREEN, outline="")
                 self.model_title.set("%s  ✓ 已配置" % model)
-                self.model_sub.set("千问实时 WebSocket · 业务空间 %s · %s · 文字/屏幕帧/工具调用（无麦克风）" % (
+                self.model_sub.set("千问实时 WebSocket · 业务空间 %s · %s · 屏幕帧/工具调用 · 语音可选" % (
                     workspace or "未填（共享网关）", region))
             else:
                 self.model_dot.create_oval(2, 2, 12, 12, fill=AMBER, outline="")
@@ -740,15 +745,16 @@ class SuperdiveApp:
         model = tk.StringVar(value=os.environ.get("SUPERDIVE_MODEL", ""))
         key_value = os.environ.get("SUPERDIVE_API_KEY", "")
         key = tk.StringVar(value=key_value)
-        rt_model = tk.StringVar(value=os.environ.get("SUPERDIVE_REALTIME_MODEL", DEFAULT_REALTIME_MODEL))
-        rt_workspace = tk.StringVar(value=os.environ.get("SUPERDIVE_REALTIME_WORKSPACE", ""))
-        rt_region = tk.StringVar(value=os.environ.get("SUPERDIVE_REALTIME_REGION", DEFAULT_REALTIME_REGION))
-        rt_key = tk.StringVar(value=os.environ.get("SUPERDIVE_REALTIME_API_KEY", ""))
+        realtime = RealtimeConfig.from_env()
+        rt_model = tk.StringVar(value=realtime.model)
+        rt_workspace = tk.StringVar(value=realtime.workspace)
+        rt_region = tk.StringVar(value=realtime.region)
+        rt_key = tk.StringVar(value=realtime.api_key)
 
         body = tk.Frame(dlg, bg=BG)
         body.pack(fill="both", expand=True, padx=30, pady=24)
         tk.Label(body, text="模型设置", bg=BG, fg=TEXT, font=self._f(22, "bold"), anchor="w").pack(fill="x")
-        tk.Label(body, text="离线演示不需要 Key；Chat 用 OpenAI 兼容视觉接口；实时用千问 Omni Realtime（文字 + 屏幕帧 + 工具调用，无麦克风）。",
+        tk.Label(body, text="离线演示不需要 Key；Chat 用 OpenAI 兼容视觉接口；实时用千问 Omni Realtime（文字 + 屏幕帧 + 工具调用；麦克风语音是默认关闭的可选功能）。",
                  bg=BG, fg=MUTED, font=self._f(12), anchor="w", justify="left", wraplength=565).pack(fill="x", pady=(4, 12))
 
         for text, value in (
@@ -902,9 +908,8 @@ class SuperdiveApp:
         if self.planner_mode.get() == "mock":
             return MockPlanner()
         if self.planner_mode.get() == "qwen_realtime":
-            api_key = os.environ.get("SUPERDIVE_REALTIME_API_KEY", "").strip()
-            workspace = os.environ.get("SUPERDIVE_REALTIME_WORKSPACE", "").strip()
-            if not api_key:
+            realtime = RealtimeConfig.from_env()
+            if not realtime.configured:
                 if messagebox.askyesno("还没有配置千问实时模型",
                                        "千问实时模式需要百炼 API Key。\n要打开「模型设置」填写吗？",
                                        parent=parent or self.root):
@@ -912,10 +917,10 @@ class SuperdiveApp:
                     self.open_settings()
                 return None
             return QwenRealtimePlanner(
-                api_key=api_key,
-                workspace=workspace,
-                model=os.environ.get("SUPERDIVE_REALTIME_MODEL", DEFAULT_REALTIME_MODEL).strip() or DEFAULT_REALTIME_MODEL,
-                region=os.environ.get("SUPERDIVE_REALTIME_REGION", DEFAULT_REALTIME_REGION).strip() or DEFAULT_REALTIME_REGION,
+                api_key=realtime.api_key,
+                workspace=realtime.workspace,
+                model=realtime.model,
+                region=realtime.region,
             )
         api_key = os.environ.get("SUPERDIVE_API_KEY", "").strip()
         model = os.environ.get("SUPERDIVE_MODEL", "").strip()
@@ -1582,8 +1587,7 @@ class TopBar:
             if self.app.planner_mode.get() == "mock":
                 return "mock"
             if self.app.planner_mode.get() == "qwen_realtime":
-                model = os.environ.get("SUPERDIVE_REALTIME_MODEL", DEFAULT_REALTIME_MODEL).strip()
-                return _shorten(model or "未配置", 22)
+                return _shorten(RealtimeConfig.from_env().model, 22)
             model = os.environ.get("SUPERDIVE_MODEL", "").strip()
             return _shorten(model or "未配置", 22)
         if planner_name == "mock":

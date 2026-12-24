@@ -125,7 +125,6 @@ class ScreenSampler:
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._error: str | None = None
-        self.captured = 0
 
     def start(self) -> None:
         if self._thread is not None and self._thread.is_alive():
@@ -145,7 +144,6 @@ class ScreenSampler:
                 with self._cond:
                     self._seq = max(self._seq, seq)
                     self._latest = frame
-                    self.captured += 1
                     self._error = None
                     self._cond.notify_all()
             except Exception as exc:  # keep the sampler alive; surface the last error

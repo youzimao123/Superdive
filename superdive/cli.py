@@ -1,4 +1,4 @@
-"""Command-line entry point for Superdive 0.1.0."""
+"""Command-line entry point for Superdive."""
 
 from __future__ import annotations
 
@@ -12,13 +12,12 @@ from typing import Any
 
 from . import __version__
 from .actions import WindowsExecutor
-from .capture import capture_once
+from .capture import ScreenSampler, capture_once
 from .config import load_dotenv
 from .loop import LoopResult, run_task
 from .planner import MockPlanner, OpenAICompatiblePlanner
 from .realtime import DEFAULT_REALTIME_MODEL, DEFAULT_REALTIME_REGION, QwenRealtimePlanner
 from .safety import KillSwitch
-from .capture import ScreenSampler
 
 
 def _default_runs_dir() -> str:
@@ -30,7 +29,7 @@ def _default_runs_dir() -> str:
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="superdive",
-        description="Superdive 0.1.0 — Windows 准实时桌面智能体 MVP。默认只预览下一步，加 --live 才真正操作。",
+        description=f"Superdive {__version__} — Windows 准实时桌面智能体 MVP。默认只预览下一步，加 --live 才真正操作。",
     )
     parser.add_argument("--version", action="version", version="superdive " + __version__)
     parser.add_argument("--task", help="要给 Superdive 的任务，例如：打开记事本输入 hello")

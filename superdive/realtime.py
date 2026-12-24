@@ -6,9 +6,10 @@ task, JPEG frames of the desktop and tool results, and responds by calling the
 ``computer_action`` function (or, failing that, returns text which we reject
 with a clear error).
 
-The microphone is not used.  Qwen's WebSocket protocol requires an
-``input_audio_buffer.append`` before every image, so a 100 ms block of digital
-silence is sent before each frame as protocol scaffolding.
+This planner does not consume microphone audio.  Qwen's WebSocket protocol
+requires an ``input_audio_buffer.append`` before every image, so a 100 ms block
+of digital silence is sent before each frame as protocol scaffolding.  Optional
+voice dictation happens before planning in ``voice.py`` and arrives as task text.
 """
 
 from __future__ import annotations
@@ -23,11 +24,10 @@ import time
 from typing import Any, Callable, Iterator
 
 from .capture import Frame
+from .config import DEFAULT_REALTIME_MODEL, DEFAULT_REALTIME_REGION
 from .planner import SYSTEM_PROMPT, PlannerError, parse_plan
 
 
-DEFAULT_REALTIME_MODEL = "qwen3.8-omni-flash-realtime"
-DEFAULT_REALTIME_REGION = "cn-beijing"
 TOOL_NAME = "computer_action"
 _MAX_IMAGE_B64_BYTES = 256 * 1024
 _MAX_IMAGE_RAW_BYTES = 190 * 1000
@@ -250,7 +250,6 @@ class QwenRealtimePlanner:
         self.name = "qwen-realtime:%s" % self.model
         self.last_timing: dict[str, Any] = {}
         self.last_text = ""
-        self.last_usage = None
         self.last_error: str | None = None
         self._session_factory = session_factory or self._create_sdk_session
         self._session: Any = None
@@ -473,7 +472,6 @@ class QwenRealtimePlanner:
     ) -> dict[str, Any]:
         started = time.monotonic()
         self.last_text = ""
-        self.last_usage = None
         self.last_error = None
         self.last_timing = {"mode": "realtime"}
         try:
@@ -589,7 +587,7 @@ class QwenRealtimePlanner:
                         parsed = None
                         try:
                             parsed = json.loads(arguments or "{}")
-                        except (TypeError, ValueError) as exc:
+                        except (TypeError, ValueError):
                             parsed = _repair_tool_arguments(arguments)
                             if parsed is None:
                                 failure_retryable = True

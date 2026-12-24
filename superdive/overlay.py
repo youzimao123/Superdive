@@ -14,8 +14,6 @@ import tkinter as tk
 from ctypes import wintypes
 from tkinter import font as tkfont
 
-ACCENT = "#3B82F6"
-ACCENT_LIGHT = "#93C5FD"
 INK = "#0B1220"
 
 
@@ -96,7 +94,6 @@ class ObservationOverlay:
 
     def __init__(self, root: tk.Tk, family: str) -> None:
         self.root = root
-        self.family = family
         self.width = int(root.winfo_screenwidth())
         self.height = int(root.winfo_screenheight())
         self._last_rect: tuple[int, int, int, int] | None = None
