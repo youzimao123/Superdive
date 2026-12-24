@@ -160,12 +160,18 @@ class QwenRealtimePlannerTests(unittest.TestCase):
             {"type": "session.updated", "session": {}},
             {"type": "response.text.delta", "delta": "I will click the input box."},
             {"type": "response.done", "response": {"id": "r1", "output": []}},
+            {"type": "response.text.delta", "delta": "I will click the input box."},
+            {"type": "response.done", "response": {"id": "r2", "output": []}},
         ]
         planner, session = self.make_planner(events)
         with self.assertRaises(PlannerError) as ctx:
             planner.plan("打开豆包发你好", make_frame(), [], dry_run=True)
         self.assertIn("没有调用", str(ctx.exception))
         self.assertIn("I will click", str(ctx.exception))
+        self.assertEqual(len(session.named("create_response")), 2)
+        correction = session.named("create_item")[-1]
+        self.assertEqual(correction["type"], "message")
+        self.assertIn("Do not answer with prose", correction["content"][0]["text"])
         planner.close()
         self.assertTrue(session.closed)
 
@@ -212,11 +218,59 @@ class QwenRealtimePlannerTests(unittest.TestCase):
             {"type": "response.function_call_arguments.done", "call_id": "c1",
              "name": TOOL_NAME, "arguments": "{not json"},
             {"type": "response.done", "response": {"id": "r1", "output": []}},
+            {"type": "response.function_call_arguments.done", "call_id": "c2",
+             "name": TOOL_NAME, "arguments": "{still not json"},
+            {"type": "response.done", "response": {"id": "r2", "output": []}},
         ]
         planner, session = self.make_planner(events)
         with self.assertRaises(PlannerError) as ctx:
             planner.plan("打开豆包", make_frame(), [], dry_run=True)
         self.assertIn("不是合法 JSON", str(ctx.exception))
+        self.assertEqual(len(session.named("create_response")), 2)
+        correction = session.named("create_item")[-1]
+        self.assertEqual(correction["type"], "function_call_output")
+        self.assertEqual(correction["call_id"], "c1")
+        self.assertIn("No action was executed", correction["output"])
+        planner.close()
+
+    def test_invalid_arguments_get_one_retry_then_valid_action(self):
+        events = [
+            {"type": "session.updated", "session": {}},
+            {"type": "response.function_call_arguments.done", "call_id": "c1", "name": TOOL_NAME,
+             "arguments": '{"action":"click","x":305, 194}'},
+            {"type": "response.done", "response": {"id": "r1", "output": []}},
+            tool_done("c2", {"thought": "点击新建按钮", "action": "click", "x": 305, "y": 194}),
+            {"type": "response.done", "response": {"id": "r2", "output": []}},
+        ]
+        planner, session = self.make_planner(events)
+        action = planner.plan("打开WPS新建文档", make_frame(), [], dry_run=True)
+        # For x-missing-y shorthand we repair locally without spending a retry.
+        self.assertEqual(action["x"], 585.6)
+        self.assertEqual(planner._turns_in_session, 1)
+        self.assertEqual(len(session.named("create_response")), 1)
+        self.assertNotIn("retries", planner.last_timing)
+        self.assertEqual(planner._pending_call_id, "c1")
+        planner.close()
+
+        events2 = [
+            {"type": "session.updated", "session": {}},
+            {"type": "response.function_call_arguments.done", "call_id": "c1", "name": TOOL_NAME,
+             "arguments": "{not json"},
+            {"type": "response.done", "response": {"id": "r1", "output": []}},
+            tool_done("c2", {"thought": "点击新建按钮", "action": "click", "x": 305, "y": 194}),
+            {"type": "response.done", "response": {"id": "r2", "output": []}},
+        ]
+        planner, session = self.make_planner(events2)
+        action = planner.plan("打开WPS新建文档", make_frame(), [], dry_run=True)
+        self.assertEqual(action["x"], 585.6)
+        self.assertEqual(planner.last_timing.get("retries"), 1)
+        self.assertEqual(planner._turns_in_session, 2)
+        self.assertEqual(len(session.named("create_response")), 2)
+        pending_items = [i for i in session.named("create_item") if i["type"] == "function_call_output"]
+        # retry output for bad call c1; no execute result yet
+        self.assertEqual(pending_items[0]["call_id"], "c1")
+        self.assertIn("ERROR", pending_items[0]["output"])
+        self.assertEqual(planner._pending_call_id, "c2")
         planner.close()
 
     def test_coordinate_shorthand_missing_y_key_is_repaired(self):

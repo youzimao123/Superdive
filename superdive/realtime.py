@@ -364,6 +364,39 @@ class QwenRealtimePlanner:
         prefix = ("Qwen 实时错误 %s：" % code) if code else "Qwen 实时错误："
         raise PlannerError(prefix + str(message)[:600])
 
+    def _read_response(self, started: float) -> tuple[list[tuple[str | None, str | None, dict[str, Any]]], list[str], float | None]:
+        """Read server events until response.done for the current response.create."""
+
+        ttfb: float | None = None
+        calls: list[tuple[str | None, str | None, dict[str, Any]]] = []
+        text_parts: list[str] = []
+        while True:
+            event = self._next_event()
+            kind = str(event.get("type") or "")
+            now = time.monotonic()
+            if ttfb is None and kind not in ("session.created", "session.updated"):
+                ttfb = now - started
+            if kind == "error":
+                self._raise_event_error(event)
+            if kind in ("response.text.delta", "response.text.text"):
+                delta = event.get("delta") or event.get("text") or ""
+                if isinstance(delta, str):
+                    text_parts.append(delta)
+            elif kind == "response.text.done":
+                text = event.get("text")
+                if isinstance(text, str) and not text_parts:
+                    text_parts.append(text)
+            elif kind == "response.function_call_arguments.done":
+                if event.get("name") == TOOL_NAME:
+                    calls.append((event.get("call_id"), event.get("arguments"), event))
+            elif kind == "response.done":
+                response = event.get("response") or {}
+                if isinstance(response, dict):
+                    self._collect_response_parts(response, calls, text_parts)
+                return calls, text_parts, ttfb
+            elif kind in ("session.finished", "session.closed"):
+                raise PlannerError("Qwen 实时会话在等待回复时结束")
+
     # ------------------------------------------------------------------ planning
     def plan(
         self,
@@ -444,85 +477,112 @@ class QwenRealtimePlanner:
             self._turns_in_session += 1
 
             ttfb: float | None = None
-            calls: list[tuple[str | None, str | None, dict[str, Any]]] = []
-            text_parts: list[str] = []
+            retries = 0
             while True:
-                event = self._next_event()
-                kind = str(event.get("type") or "")
-                now = time.monotonic()
-                if ttfb is None and kind not in ("session.created", "session.updated"):
-                    ttfb = now - started
-                if kind == "error":
-                    self._raise_event_error(event)
-                if kind in ("response.text.delta", "response.text.text"):
-                    delta = event.get("delta") or event.get("text") or ""
-                    if isinstance(delta, str):
-                        text_parts.append(delta)
-                elif kind == "response.text.done":
-                    text = event.get("text")
-                    if isinstance(text, str) and not text_parts:
-                        text_parts.append(text)
-                elif kind == "response.function_call_arguments.done":
-                    name = event.get("name")
-                    if name == TOOL_NAME:
-                        calls.append((event.get("call_id"), event.get("arguments"), event))
-                elif kind == "response.done":
-                    response = event.get("response") or {}
-                    if isinstance(response, dict):
-                        self._collect_response_parts(response, calls, text_parts)
-                    break
-                elif kind in ("session.finished", "session.closed"):
-                    raise PlannerError("Qwen 实时会话在等待回复时结束")
+                calls, text_parts, attempt_ttfb = self._read_response(started)
+                if ttfb is None:
+                    ttfb = attempt_ttfb
+                self.last_text = "".join(text_parts)
+                payload: dict[str, Any] | None = None
+                failure_text = ""
+                failure_retryable = False
+                pending_call_id: str | None = None
+                from_text = False
 
-            self.last_text = "".join(text_parts)
-            self.last_timing = {
-                "mode": "realtime",
-                "ttfb_seconds": round(ttfb, 3) if ttfb is not None else None,
-                "total_seconds": round(time.monotonic() - started, 3),
-                "image_width": sent_width,
-                "image_height": sent_height,
-            }
-            if not calls:
-                # Qwen3.8 occasionally answers with a bare JSON action instead
-                # of a function call (observed after a session rotation).
-                # Accept only a parseable action object; still reject prose.
-                payload = None
-                if self.last_text.strip():
-                    try:
-                        parsed = parse_plan(self.last_text)
-                    except PlannerError:
+                if not calls:
+                    # Qwen occasionally answers with a bare JSON action instead
+                    # of a function call. Accept only a parseable action object.
+                    parsed: Any = None
+                    if self.last_text.strip():
+                        try:
+                            parsed = parse_plan(self.last_text)
+                        except PlannerError:
+                            parsed = None
+                        if parsed is None:
+                            parsed = _repair_tool_arguments(self.last_text)
+                        if isinstance(parsed, dict) and parsed.get("action"):
+                            payload = parsed
+                            from_text = True
+                    if payload is None:
+                        failure_retryable = True
+                        if self.last_text:
+                            failure_text = "实时模型没有调用 %s 工具，而是返回了文本：%r" % (TOOL_NAME, self.last_text[:260])
+                        else:
+                            failure_text = "实时模型回复结束，但既没有工具调用也没有文本"
+                elif len(calls) > 1:
+                    failure_text = "实时模型一次返回了 %d 个动作；一次只能执行一个动作" % len(calls)
+                else:
+                    call_id, arguments, _source = calls[0]
+                    if not call_id:
+                        failure_retryable = True
+                        failure_text = "实时模型工具调用缺少 call_id"
+                    else:
                         parsed = None
-                    if parsed is None:
-                        parsed = _repair_tool_arguments(self.last_text)
-                    if isinstance(parsed, dict) and parsed.get("action"):
-                        payload = _normalized_coords_to_frame(parsed, frame)
-                if payload is None:
-                    if self.last_text:
-                        raise PlannerError(
-                            "实时模型没有调用 %s 工具，而是返回了文本：%r" % (TOOL_NAME, self.last_text[:260])
-                        )
-                    raise PlannerError("实时模型回复结束，但既没有工具调用也没有文本")
-                self._pending_text_reply = True
-                payload.setdefault("thought", "")
-                return payload
-            if len(calls) > 1:
-                raise PlannerError("实时模型一次返回了 %d 个动作；一次只能执行一个动作" % len(calls))
-            call_id, arguments, _source = calls[0]
-            if not call_id:
-                raise PlannerError("实时模型工具调用缺少 call_id")
-            try:
-                payload = json.loads(arguments or "{}")
-            except (TypeError, ValueError) as exc:
-                payload = _repair_tool_arguments(arguments)
-                if payload is None:
-                    raise PlannerError("实时模型工具参数不是合法 JSON：%s" % str(arguments)[:260]) from exc
-                self.last_timing["arguments_repaired"] = True
-            if not isinstance(payload, dict):
-                raise PlannerError("实时模型工具参数必须是 JSON object")
-            payload = _normalized_coords_to_frame(payload, frame)
-            self._pending_call_id = str(call_id)
-            payload.setdefault("thought", "")
-            return payload
+                        try:
+                            parsed = json.loads(arguments or "{}")
+                        except (TypeError, ValueError) as exc:
+                            parsed = _repair_tool_arguments(arguments)
+                            if parsed is None:
+                                failure_retryable = True
+                                failure_text = "实时模型工具参数不是合法 JSON：%s" % str(arguments)[:260]
+                            else:
+                                self.last_timing["arguments_repaired"] = True
+                        if not failure_text:
+                            if not isinstance(parsed, dict):
+                                failure_retryable = True
+                                failure_text = "实时模型工具参数必须是 JSON object"
+                            else:
+                                payload = parsed
+                                pending_call_id = str(call_id)
+
+                if payload is not None:
+                    payload = _normalized_coords_to_frame(payload, frame)
+                    payload.setdefault("thought", "")
+                    if from_text:
+                        self._pending_text_reply = True
+                        self._pending_call_id = None
+                    else:
+                        self._pending_call_id = pending_call_id
+                        self._pending_text_reply = False
+                    self.last_timing.update({
+                        "mode": "realtime",
+                        "ttfb_seconds": round(ttfb, 3) if ttfb is not None else None,
+                        "total_seconds": round(time.monotonic() - started, 3),
+                        "image_width": sent_width,
+                        "image_height": sent_height,
+                    })
+                    if retries:
+                        self.last_timing["retries"] = retries
+                    return payload
+
+                # No usable action. Give the model ONE format-correction retry in
+                # the same session; nothing was executed for these arguments.
+                if failure_retryable and retries == 0 and self._turns_in_session < self.max_turns_per_session:
+                    retries += 1
+                    if calls and calls[0][0]:
+                        session.create_item({
+                            "type": "function_call_output",
+                            "call_id": str(calls[0][0]),
+                            "output": (
+                                "ERROR: your computer_action arguments were not usable (%s). "
+                                "No action was executed. Call computer_action again with STRICTLY valid JSON, "
+                                "including both the x and y keys, e.g. {\"action\":\"click\",\"x\":305,\"y\":194}."
+                            ) % failure_text[:300],
+                        })
+                    else:
+                        session.create_item({
+                            "type": "message",
+                            "role": "user",
+                            "content": [{"type": "input_text", "text": (
+                                "Your previous reply was not usable (%s). Do not answer with prose. "
+                                "Call computer_action exactly once now with valid JSON arguments for the next "
+                                "action; coordinates use both x and y keys." % failure_text[:300]
+                            )}],
+                        })
+                    session.create_response()
+                    self._turns_in_session += 1
+                    continue
+                raise PlannerError(failure_text)
         except Exception as exc:
             self.last_error = str(exc)
             raise
