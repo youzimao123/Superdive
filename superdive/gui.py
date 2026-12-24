@@ -836,7 +836,7 @@ class SuperdiveApp:
         if self.session_active and self.stop_event is not None:
             self.stop_event.set()
             if self.topbar is not None:
-                self.topbar.set_status("正在停止…（等当前模型调用返回）")
+                self.topbar.set_status("正在停止…（实时模式会立即取消当前请求）")
 
     # --------------------------------------------------------------- events
     def _poll_events(self) -> None:

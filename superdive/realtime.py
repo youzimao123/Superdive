@@ -18,6 +18,7 @@ import copy
 import io
 import json
 import re
+import threading
 import time
 from typing import Any, Callable, Iterator
 
@@ -257,6 +258,13 @@ class QwenRealtimePlanner:
         self._pending_text_reply = False
         self._first_turn = True
         self._turns_in_session = 0
+        self._closed = False
+        self._stop_event: Any = None
+        self._cancel_watcher: threading.Thread | None = None
+        self._response_active = False
+        self._response_created = False
+        self._cancel_requested = False
+        self._cancel_sent = False
 
     # ------------------------------------------------------------------ setup
     def _create_sdk_session(self) -> Any:
@@ -318,11 +326,54 @@ class QwenRealtimePlanner:
         self._pending_text_reply = False
         self._first_turn = True
         self._turns_in_session = 0
+        self._response_active = False
+        self._response_created = False
+        self._cancel_requested = False
+        self._cancel_sent = False
         if session is not None:
             try:
                 session.close()
             except Exception:
                 pass
+
+    # ------------------------------------------------------------ interruption
+    def bind_stop_event(self, stop_event: Any) -> None:
+        """Watch the loop's stop_event and cancel an in-flight realtime response."""
+
+        self._stop_event = stop_event
+        if self._cancel_watcher is None or not self._cancel_watcher.is_alive():
+            self._cancel_watcher = threading.Thread(
+                target=self._watch_cancel, daemon=True, name="superdive-realtime-cancel",
+            )
+            self._cancel_watcher.start()
+
+    def _watch_cancel(self) -> None:
+        while not self._closed:
+            event = self._stop_event
+            if event is not None and event.is_set():
+                if self._response_active:
+                    self.cancel()
+                    return
+                time.sleep(0.05)
+                continue
+            time.sleep(0.05)
+
+    def cancel(self) -> None:
+        """Send response.cancel for an in-flight response (thread-safe enough for the SDK)."""
+
+        session = self._session
+        if session is None or self._closed or self._cancel_sent:
+            return
+        if not self._response_created:
+            # The service rejects response.cancel until response.created arrives;
+            # remember the request and send it from _read_response at that point.
+            self._cancel_requested = True
+            return
+        try:
+            session.cancel_response()
+            self._cancel_sent = True
+        except Exception:
+            pass
 
     # ------------------------------------------------------------------ events
     def _next_event(self) -> dict[str, Any]:
@@ -370,32 +421,45 @@ class QwenRealtimePlanner:
         ttfb: float | None = None
         calls: list[tuple[str | None, str | None, dict[str, Any]]] = []
         text_parts: list[str] = []
-        while True:
-            event = self._next_event()
-            kind = str(event.get("type") or "")
-            now = time.monotonic()
-            if ttfb is None and kind not in ("session.created", "session.updated"):
-                ttfb = now - started
-            if kind == "error":
-                self._raise_event_error(event)
-            if kind in ("response.text.delta", "response.text.text"):
-                delta = event.get("delta") or event.get("text") or ""
-                if isinstance(delta, str):
-                    text_parts.append(delta)
-            elif kind == "response.text.done":
-                text = event.get("text")
-                if isinstance(text, str) and not text_parts:
-                    text_parts.append(text)
-            elif kind == "response.function_call_arguments.done":
-                if event.get("name") == TOOL_NAME:
-                    calls.append((event.get("call_id"), event.get("arguments"), event))
-            elif kind == "response.done":
-                response = event.get("response") or {}
-                if isinstance(response, dict):
-                    self._collect_response_parts(response, calls, text_parts)
-                return calls, text_parts, ttfb
-            elif kind in ("session.finished", "session.closed"):
-                raise PlannerError("Qwen 实时会话在等待回复时结束")
+        try:
+            while True:
+                event = self._next_event()
+                kind = str(event.get("type") or "")
+                now = time.monotonic()
+                if ttfb is None and kind not in ("session.created", "session.updated"):
+                    ttfb = now - started
+                if kind == "error":
+                    self._raise_event_error(event)
+                if kind in ("response.canceled", "response.cancelled"):
+                    raise PlannerError("已取消当前模型响应")
+                if kind.startswith("response.") and kind not in ("response.canceled", "response.cancelled", "response.done"):
+                    self._response_created = True
+                    if self._cancel_requested and not self._cancel_sent:
+                        self.cancel()
+                if kind in ("response.text.delta", "response.text.text"):
+                    delta = event.get("delta") or event.get("text") or ""
+                    if isinstance(delta, str):
+                        text_parts.append(delta)
+                elif kind == "response.text.done":
+                    text = event.get("text")
+                    if isinstance(text, str) and not text_parts:
+                        text_parts.append(text)
+                elif kind == "response.function_call_arguments.done":
+                    if event.get("name") == TOOL_NAME:
+                        calls.append((event.get("call_id"), event.get("arguments"), event))
+                elif kind == "response.done":
+                    response = event.get("response") or {}
+                    if isinstance(response, dict):
+                        status = str(response.get("status") or "").lower()
+                        if status in ("cancelled", "canceled"):
+                            raise PlannerError("已取消当前模型响应")
+                        self._collect_response_parts(response, calls, text_parts)
+                    return calls, text_parts, ttfb
+                elif kind in ("session.finished", "session.closed"):
+                    raise PlannerError("Qwen 实时会话在等待回复时结束")
+        finally:
+            self._response_active = False
+            self._response_created = False
 
     # ------------------------------------------------------------------ planning
     def plan(
@@ -473,6 +537,10 @@ class QwenRealtimePlanner:
             session.append_audio(_SILENT_AUDIO_B64)
             session.append_video(image_b64)
             session.commit()
+            self._response_active = True
+            self._response_created = False
+            self._cancel_requested = False
+            self._cancel_sent = False
             session.create_response()
             self._turns_in_session += 1
 
@@ -579,6 +647,10 @@ class QwenRealtimePlanner:
                                 "action; coordinates use both x and y keys." % failure_text[:300]
                             )}],
                         })
+                    self._response_active = True
+                    self._response_created = False
+                    self._cancel_requested = False
+                    self._cancel_sent = False
                     session.create_response()
                     self._turns_in_session += 1
                     continue
@@ -623,4 +695,5 @@ class QwenRealtimePlanner:
             text_parts.append(text)
 
     def close(self) -> None:
+        self._closed = True
         self._close_session()

@@ -1,6 +1,8 @@
 import base64
 import io
 import json
+import queue
+import threading
 import time
 import unittest
 
@@ -68,6 +70,36 @@ class FakeSession:
 
     def named(self, name):
         return [payload for kind, payload in self.calls if kind == name]
+
+
+class BlockingCancelSession(FakeSession):
+    """A session that stays in an active response until cancelled."""
+
+    def __init__(self):
+        super().__init__([])
+        self.queue = queue.Queue()
+        self.cancel_called = False
+        self.started = False
+
+    def events(self):
+        yield {"type": "session.updated", "session": {}}
+        while True:
+            try:
+                event = self.queue.get(timeout=5)
+            except queue.Empty:
+                return
+            yield event
+            if event.get("type") in ("response.done", "response.canceled"):
+                return
+
+    def create_response(self, *args, **kwargs):
+        super().create_response(*args, **kwargs)
+        self.started = True
+        self.queue.put({"type": "response.created", "response": {"id": "resp-1"}})
+
+    def cancel_response(self):
+        self.cancel_called = True
+        self.queue.put({"type": "response.canceled"})
 
 
 def tool_done(call_id, payload):
@@ -335,6 +367,32 @@ class QwenRealtimePlannerTests(unittest.TestCase):
         self.assertEqual(sessions[1].named("create_item")[0]["type"], "message")
         planner.close()
         self.assertTrue(sessions[2].closed)
+
+    def test_stop_event_cancels_an_inflight_realtime_response(self):
+        session = BlockingCancelSession()
+        planner = QwenRealtimePlanner(api_key="key", workspace="", session_factory=lambda: session)
+        stop = threading.Event()
+        planner.bind_stop_event(stop)
+        outcome = {}
+
+        def worker():
+            try:
+                outcome["action"] = planner.plan("打开豆包发你好", make_frame(), [], dry_run=True)
+            except Exception as exc:
+                outcome["error"] = str(exc)
+
+        thread = threading.Thread(target=worker, daemon=True)
+        thread.start()
+        deadline = time.monotonic() + 2.0
+        while not session.started and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertTrue(session.started, "the fake session never received response.create")
+        stop.set()
+        thread.join(3.0)
+        self.assertFalse(thread.is_alive(), "planner.plan stayed blocked after stop_event")
+        self.assertTrue(session.cancel_called)
+        self.assertIn("已取消", outcome.get("error", ""))
+        planner.close()
 
     def test_requires_key_but_workspace_is_optional(self):
         with self.assertRaises(PlannerError):

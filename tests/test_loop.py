@@ -246,6 +246,31 @@ class LoopTests(unittest.TestCase):
         self.assertTrue(_screens_visually_same(first, reencoded))
         self.assertFalse(_screens_visually_same(first, changed_frame))
 
+    def test_stop_event_binds_to_planner_and_converts_plan_error_to_stopped(self):
+        class StopAwarePlanner:
+            name = "stop-aware"
+
+            def __init__(self):
+                self.bound = None
+                self.stop_event = None
+
+            def bind_stop_event(self, event):
+                self.bound = event
+
+            def plan(self, task, frame, history, *, dry_run=False):
+                self.stop_event.set()
+                raise RuntimeError("已取消当前模型响应")
+
+        planner = StopAwarePlanner()
+        stop = threading.Event()
+        planner.stop_event = stop
+        result = run_task("task", planner, FakeSampler(), executor=FakeExecutor(),
+                          dry_run=False, stop_event=stop, max_steps=3)
+        self.assertIs(planner.bound, stop)
+        self.assertEqual(result.status, "stopped")
+        self.assertEqual(result.steps, 0)
+        self.assertEqual(result.message, "已急停")
+
 
 if __name__ == "__main__":
     unittest.main()

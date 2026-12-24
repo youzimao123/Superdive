@@ -93,6 +93,12 @@ def run_task(
 
     started = time.monotonic()
     stop_event = stop_event or threading.Event()
+    bind_stop = getattr(planner, "bind_stop_event", None)
+    if callable(bind_stop):
+        try:
+            bind_stop(stop_event)
+        except Exception:
+            pass
     history: list[dict[str, Any]] = []
     next_frame_not_before: float | None = None
     previous_action: dict[str, Any] | None = None
@@ -208,6 +214,8 @@ def run_task(
             raw = planner.plan(task, frame, history, dry_run=False)
         except Exception as exc:
             model_seconds = time.monotonic() - plan_started
+            if stop_event.is_set():
+                return LoopResult("stopped", step - 1, "已急停", history, elapsed())
             _notify(on_step, step=step, frame=frame, action_raw=None, action=None, result="", error=str(exc),
                     **timing_fields(model_seconds, step_started))
             return LoopResult("error", step, "模型调用失败：%s" % exc, history, elapsed())
