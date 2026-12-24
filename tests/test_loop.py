@@ -3,9 +3,12 @@ from __future__ import annotations
 import threading
 import time
 import unittest
+import io
+
+from PIL import Image
 
 from superdive.capture import Frame
-from superdive.loop import run_task
+from superdive.loop import _screens_visually_same, run_task
 
 
 def make_frame(index: int) -> Frame:
@@ -38,6 +41,25 @@ class RecordingSampler(FakeSampler):
     def latest(self, after_seq=None, timeout=5.0, not_before=None):
         self.not_before.append(not_before)
         return super().latest(after_seq, timeout, not_before)
+
+
+class DigestSampler:
+    """Return frames whose visual-change result is controlled by their digest."""
+
+    def __init__(self, digests):
+        self.digests = list(digests)
+        self.position = 0
+        self.last_error = None
+
+    def latest(self, after_seq=None, timeout=5.0, not_before=None):
+        index = min(self.position, len(self.digests) - 1)
+        self.position += 1
+        frame = make_frame(index + 1)
+        return Frame(
+            index=frame.index, captured_at=0.0, width=1280, height=800,
+            screen_width=2560, screen_height=1600, cursor=(100, 100),
+            digest=self.digests[index], jpeg=b"\xff\xd8fake",
+        )
 
 
 class ScriptedPlanner:
@@ -153,6 +175,76 @@ class LoopTests(unittest.TestCase):
         self.assertIsNone(sampler.not_before[0])
         self.assertIsNotNone(sampler.not_before[1])
         self.assertGreaterEqual(sampler.not_before[1], started + 0.05)
+
+    def test_repeated_identical_action_with_unchanged_screen_stops_the_loop(self):
+        action = {"action": "click", "x": 5, "y": 6}
+        planner = ScriptedPlanner([action, action, action, {"action": "done", "summary": "never"}])
+        executor = FakeExecutor()
+        result = run_task("task", planner, DigestSampler(["same", "same", "same"]),
+                          executor=executor, dry_run=False, max_steps=6, settle_seconds=0.0)
+        self.assertEqual(result.status, "loop")
+        self.assertEqual(result.steps, 2)
+        self.assertEqual(executor.calls, ["click", "click"])
+        self.assertIn("画面没有变化", result.message)
+        self.assertIn("screen unchanged", result.history[0]["result"])
+
+    def test_same_action_is_allowed_when_the_screen_changes(self):
+        action = {"action": "click", "x": 5, "y": 6}
+        planner = ScriptedPlanner([action, action, action])
+        executor = FakeExecutor()
+        result = run_task("task", planner, DigestSampler(["a", "b", "c", "d"]),
+                          executor=executor, dry_run=False, max_steps=3, settle_seconds=0.0)
+        self.assertEqual(result.status, "max_steps")
+        self.assertEqual(result.steps, 3)
+        self.assertEqual(executor.calls, ["click", "click", "click"])
+
+    def test_done_is_rejected_once_when_last_action_left_screen_unchanged(self):
+        planner = ScriptedPlanner([
+            {"action": "click", "x": 1, "y": 2},
+            {"action": "done", "summary": "premature"},
+            {"action": "wait", "seconds": 0.01},
+            {"action": "done", "summary": "verified done"},
+        ])
+        executor = FakeExecutor()
+        result = run_task("task", planner, DigestSampler(["a", "a", "a", "b"]),
+                          executor=executor, dry_run=False, max_steps=6, settle_seconds=0.0)
+        self.assertEqual(result.status, "done")
+        self.assertEqual(result.message, "verified done")
+        self.assertEqual(executor.calls, ["click", "wait"])
+        self.assertTrue(result.history[1]["result"].startswith("NEEDS_VERIFICATION"))
+        self.assertEqual(result.steps, 4)
+
+    def test_done_is_not_accepted_twice_after_first_rejection(self):
+        planner = ScriptedPlanner([
+            {"action": "click", "x": 1, "y": 2},
+            {"action": "done", "summary": "first"},
+            {"action": "done", "summary": "second"},
+        ])
+        executor = FakeExecutor()
+        result = run_task("task", planner, DigestSampler(["a", "a", "a"]),
+                          executor=executor, dry_run=False, max_steps=6, settle_seconds=0.0)
+        self.assertEqual(result.status, "done")
+        self.assertEqual(result.message, "second")
+        self.assertEqual(executor.calls, ["click"])
+
+    def test_real_jpeg_screen_comparison_ignores_reencode_noise_but_sees_ui_change(self):
+        def frame(jpeg, digest):
+            return Frame(index=1, captured_at=0.0, width=320, height=200,
+                         screen_width=320, screen_height=200, cursor=(0, 0), digest=digest, jpeg=jpeg)
+
+        def encode(image, quality=80):
+            buffer = io.BytesIO()
+            image.save(buffer, format="JPEG", quality=quality)
+            return buffer.getvalue()
+
+        base = Image.new("RGB", (320, 200), (28, 70, 120))
+        changed = base.copy()
+        changed.paste((240, 240, 240), (40, 40, 180, 100))
+        first = frame(encode(base, 80), "first")
+        reencoded = frame(encode(base, 70), "second")
+        changed_frame = frame(encode(changed, 80), "third")
+        self.assertTrue(_screens_visually_same(first, reencoded))
+        self.assertFalse(_screens_visually_same(first, changed_frame))
 
 
 if __name__ == "__main__":

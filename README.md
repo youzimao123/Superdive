@@ -3,7 +3,7 @@
 > 一个 Windows 优先的开源「准实时桌面 computer-use 智能体」实验项目。
 > 目标：做出接近 OpenAI Skydive 体验的开源替代——持续看屏、随时接收指令、边看边操作。
 >
-> **当前状态：v0.3.2「M1 外壳 + M2 延迟切片 + M3 实时适配第一版」。** M1 已交付 Skydive 式顶部圆角输入条、观察框与 Agent 光标、一次性授权后默认直接执行、快捷键和托盘；M2 已接入 SSE 流式、持久 HTTP 连接和每步计时。**v0.3.0 新增「千问实时音视频」模式：一个任务复用 `qwen3.8-omni-flash-realtime` WebSocket，文字下指令、发送屏幕帧、模型用 `computer_action` Function Calling 返回动作；无麦克风。已用真实百炼 Key 跑通 `打开豆包发你好`（5 步 12.4s，另截屏确认豆包收到“你好”并回复）。v0.3.1 修复实时模型偶尔写出 `"x": 305, 194}`（漏 `"y"` 键）导致工具参数不是合法 JSON 的错误；v0.3.2 增加有界格式重试：参数本地修复后仍不可用或模型只回散文时，在同一会话里让模型按严格 JSON 重发一次，仍失败才报错。** v0.2.2 修复输入变灰；v0.2.3 关 DeepSeek 思考；v0.2.4 加动作后稳定窗与 launch 优先；v0.2.5 launch 后把应用窗口切到前台；v0.2.6 拦住“网页控制台地址”和 Realtime 型号用于 Chat，并对火山方舟自动关闭思考模式。语音、屏幕画圈/标注还没做（见 [路线图](docs/ROADMAP.md)）。
+> **当前状态：v0.3.3「M1 外壳 + M2 延迟切片 + M3 实时适配第一版」。** M1 已交付 Skydive 式顶部圆角输入条、观察框与 Agent 光标、一次性授权后默认直接执行、快捷键和托盘；M2 已接入 SSE 流式、持久 HTTP 连接和每步计时。**v0.3.0 新增「千问实时音视频」模式：一个任务复用 `qwen3.8-omni-flash-realtime` WebSocket，文字下指令、发送屏幕帧、模型用 `computer_action` Function Calling 返回动作；无麦克风。已用真实百炼 Key 跑通 `打开豆包发你好`（5 步 12.4s，另截屏确认豆包收到“你好”并回复）。v0.3.1 修复实时模型偶尔写出 `"x": 305, 194}`（漏 `"y"` 键）导致工具参数不是合法 JSON 的错误；v0.3.2 增加有界格式重试：参数本地修复后仍不可用或模型只回散文时，在同一会话里让模型按严格 JSON 重发一次，仍失败才报错；v0.3.3 在循环层加入画面变化检测：相同状态改变动作连续 2 次执行后画面仍无变化就停止，避免反复点无效位置；最后一步画面没变化时第一次 done 会被拒绝并要求 wait 验证。真实 `打开豆包发你好` 复测 7 步 20.0s 完成（两次 wait 后确认回复）。** v0.2.2 修复输入变灰；v0.2.3 关 DeepSeek 思考；v0.2.4 加动作后稳定窗与 launch 优先；v0.2.5 launch 后把应用窗口切到前台；v0.2.6 拦住“网页控制台地址”和 Realtime 型号用于 Chat，并对火山方舟自动关闭思考模式。语音、屏幕画圈/标注还没做（见 [路线图](docs/ROADMAP.md)）。
 
 ## 现在能做什么
 
@@ -13,6 +13,7 @@
 - **DeepSeek / 火山方舟兼容**：`deepseek-flash`、豆包视觉模型都默认开启思考模式，会先输出 `reasoning_content`（同样算 `max_tokens`），很容易把 260 token 吃光，导致“流式响应没有返回任何文本”或 JSON 只返回半截。v0.2.3/v0.2.6 对 `api.deepseek.com` 和 `ark.*.volces.com` 自动附加 `thinking: {"type":"disabled"}`；其他 OpenAI 兼容端点不会收到这个额外字段。想恢复思考模式可在 `.env` 设 `SUPERDIVE_THINKING=default`，此时这两个官方端点的 `max_tokens` 会自动提高到至少 2048（留出 reasoning_content + JSON 的额度）；第三方 DeepSeek 代理可设 `SUPERDIVE_THINKING=disabled`。
 - **火山方舟 / 豆包怎么填**：Base URL 必须是 **`https://ark.cn-beijing.volces.com/api/v3`**（不是 `https://console.volcengine.com/v1`，那是网页控制台，会 302 重定向到登录页/HTML）。模型名填方舟控制台「在线推理 / 模型列表」里**已开通**的视觉对话模型 ID，例如 `doubao-seed-2-2-turbo-261215` 或 `doubao-seed-evolving`（以账号实际开通为准；仅出现在 `/models` 目录不代表已开通，未开通会报 `ModelNotOpen`）。**`Doubao-Seed-Realtime-1.0` 是实时音视频 WebSocket 模型，不是 Chat Completions 型号；Chat 模式不能填它，v0.3.0 的实时模式接的是千问 Realtime，不是豆包 Realtime**；v0.2.6 的设置表单和 planner 会直接给出这个提示。
 - **动作后 UI 稳定窗**：真实执行一个动作后，下一张给模型的截图必须是在动作结束约 0.45 秒之后才拍的。DeepSeek 每步只需约 1 秒；若不等待，下一帧可能还是开始菜单正在展开/收起的画面，模型会以为菜单没开又按 Win，形成无限循环（v0.2.4 的核心修复）。`wait` 动作后只额外等 0.05 秒，`move` 不额外等。
+- **画面变化检测 + 循环保护（v0.3.3）**：每次有新截图后先与上一帧比较（JPEG 摘要不同时用 64×40 灰度缩略图：平均差 ≥0.6 或 ≥0.2% 像素差 ≥16 视为变化，忽略时钟等小噪声），把 `[observation after previous action: screen changed/unchanged]` 追加进上一步结果供模型参考。若相同状态改变动作（click/double_click/type/key/launch/scroll/drag）连续 2 次执行后画面都不变，立即以 `loop` 状态停止（CLI 退出 1，GUI 显示错误），避免反复点无效位置。若最后一步是状态改变动作且画面没变，模型第一次 `done` 会被拒一次，要求它先 wait/检查；再次 `done` 才接受。`wait`/`move` 不触发循环保护。
 - **动作**：模型每次返回一个 JSON 动作，支持 `click`、`double_click`、`move`、`type`、`key`、`launch`、`scroll`、`drag`、`wait`、`done`。`launch` 按开始菜单 `.lnk` 名称直接启动已安装软件（比如 `{"action":"launch","app":"WPS Office"}`），不再让模型去猜任务栏小图标。
 - **launch 会切前台**：启动前记录所有可见顶层窗口；`os.startfile` 后等待新出现的主窗口（若应用已在运行，则按应用名字匹配已有窗口标题），最多约 5 秒，然后用 `AttachThreadInput` + `SetForegroundWindow` + TOPMOST→NOTOPMOST 等方式激活并置前，返回 `focused window '…'`。v0.2.5 前只是启动，豆包窗口会停在 Edge 后面，模型看到并点击的其实是浏览器，于是“鼠标乱动”。
 - **坐标换算**：模型在缩略截图坐标里写坐标，执行时按比例换算到真实主屏（已处理 DPI 缩放）。
@@ -197,7 +198,7 @@ SUPERDIVE_REALTIME_API_KEY=sk-你的百炼Key
 - 离线 mock live：`wait → done` 两步循环，日志与退出码正常。
 - HTTP 路径：本地 mock 模型收到两次带 `image_url` 的请求，模型回复被解析并执行到 `done`。
 - 真实输入自测：SendInput 点击自测窗口按钮成功；Unicode 输入 `hello Superdive 你好` 成功；`Ctrl+A` 全选后替换为 `hotkey works 快捷键正常` 成功。
-- 41 个单元测试全部通过（含 SSE 流式 planner、DeepSeek/Ark thinking 开关、控制台 URL/Realtime 预检、动作后稳定窗、单实例互斥，以及 11 个千问实时 fake-session 单测：会话配置/工具 schema、先静音再发图、工具结果回传、文本误回复/非法 JSON/错误事件、截图压缩到 256KB 内、0–1000 归一化坐标换算与越界拒绝、8 轮后轮换并携带历史、裸 JSON 回退、漏 `"y"` 坐标简写修复、有界格式重试成功/耗尽）。
+- 46 个单元测试全部通过（含 SSE 流式 planner、DeepSeek/Ark thinking 开关、控制台 URL/Realtime 预检、动作后稳定窗、单实例互斥，11 个千问实时 fake-session 单测，以及 5 个 v0.3.3 循环保护测试：同动作+画面不变停止、画面变则允许重复、第一次 done 被拒、再次 done 接受、真实 JPEG 重编码噪声不误判而 UI 变化能识别）。
 - 真实模型单步预览：当前配置的 `gpt-6.1-terra` 对「打开WPS」返回 `{"action":"launch","app":"WPS Office"}`；本机开始菜单解析出 `WPS Office.lnk`。
 - M2 真实延迟探针（2026-12-24，`tools/latency_probe.py`，任务「打开浏览器并搜索 deep seek」，DRY-RUN，每次仅 1 次采样）：1920 宽流式 5.36s vs 非流式 5.72s；1280 宽流式 6.53s vs 非流式 5.17s；流式 `ttfb_seconds` 约 5.16s，首 token 几乎等于整段完成。另测 `gpt-5.6-terra` 流式 5.03s、`gpt-6.1-sol` 5.51s。结论：**该端点主要是约 5 秒的首 token 等待，降分辨率或换同端点模型都没显著变快**；保留 1920 宽以维持图标识别准确度，流式仅作兼容与小幅收益。
 - 最新单实例真实运行 `gui-20261224-121046-411`：7 步，步间 6–8 秒，总约 42 秒；步耗时已写入 JSON 与主窗口 `[Xs]` 显示。
@@ -208,6 +209,7 @@ SUPERDIVE_REALTIME_API_KEY=sk-你的百炼Key
 - v0.3.0 真实百炼实测（2026-12-24）：用户提供的 `sk-ws-` Key 在 `GET https://dashscope.aliyuncs.com/compatible-mode/v1/models` 返回 200，目录含 `qwen3.8-omni-flash-realtime`；未填业务空间 ID 时 SDK 回退共享网关 `wss://dashscope.aliyuncs.com/api-ws/v1/realtime`，连接后拿到 `session.created` 并完成 `session.updated`。真实两步探针第一步 `launch 豆包`，第二步 TTFB 0.156s、总 1.11s；发现模型返回的是 0–1000 归一化坐标（原样当像素会点到侧栏/任务栏），已改为按原帧比例换算。
 - v0.3.0 真实端到端（CLI live，`runs/20261224-163216`）：任务「打开豆包发你好」5 步、12.4s：launch 豆包 → click (1063.68,938.4) → type 你好 → click (1380.48,979.2) → done；另截屏 `runs/state-after-live-success.jpg` 确认豆包中出现用户消息“你好”和回复“你好！有什么可以帮你的？”。成功前一次试跑（`runs/20261224-163025`）因错误地把归一化坐标当像素，点中任务栏误开 QQ，且连续 4 次重复点同一关闭位置，最终第 9 轮触发 `Turn queue overflow: capacity=8`；这是本轮发现并修复的问题。
 - v0.3.0 协议探针：真实服务要求**每次** `input_image_buffer.append` 前都有 `input_audio_buffer.append`，否则第二轮回 `Error append image before append audio`。已改为每步发 100ms 静音 PCM；未采集麦克风。真实 wait-only 会话第 9 轮必现 `Turn queue overflow: capacity=8`；加入 8 轮轮换 + 历史摘要后，真实 11 轮 wait→done 任务完成（轮换时 `_turns_in_session` 从 8 重置为 1）。
+- v0.3.3 真实复测（`runs/20261224-172152`，CLI live，任务「打开豆包发你好」）：7 步、20.0s；launch 豆包 → 点输入框 → 输入“你好” → press enter → wait 0.5s → wait 0.8s → 确认回复后 done；最终截图 `runs/20261224-172152/step-07.jpg` 看到新一条用户“你好”和豆包回复。循环保护/结果验证没有误伤正常任务；此轮模型主动等待并确认，未实际触发 done 守卫的拒绝分支（拒绝与重试路径由单测覆盖）。
 - M1 GUI 冒烟（2026-12-24）：`tools/gui_smoketest.py` 通过——圆角顶部小框 idle/running/result 截图、观察框 + Agent 光标截图证据、覆盖层鼠标穿透（`WindowFromPoint` 命中下方窗口）、`WDA_EXCLUDEFROMCAPTURE` 成功排除覆盖层、一次性授权对话框自动接受、离线 mock 预览 → 点「执行任务」live（wait → done）、默认执行模式 live 后保持、顶部小框直接提交预览、模型设置弹窗、托盘创建成功、隐藏小框后 `WM_HOTKEY` 消息循环把它唤回。
 - 全局快捷键本机实际注册为 `Ctrl+Alt+Space`（`Ctrl+Shift+Space` 已被占用，走了回退档位）；托盘图标可用。
 - 单实例：重复启动第二次时不能拿到互斥量，会给已有实例发 `Local\SuperdiveSummon` 事件并退出；对应单元测试通过。
@@ -219,7 +221,7 @@ SUPERDIVE_REALTIME_API_KEY=sk-你的百炼Key
 - 麦克风/语音输入、播报、边说边做、全双工打断（M1 明确没做）。
 - 把每步约 5 秒的模型首 token 等待压下去：Chat 路径的同一端点/模型无显著改进；v0.3.0 实时路径首步约 2.9–3.5s、后续约 0.8–1.5s，已显著更快，但后续的连续推帧/流式多动作/语音还没做。
 - 实时模式的长任务稳定性：单会话 8 轮硬上限用“轮换 + 最近 6 步摘要”规避，已验证 11 轮 wait 任务；尚未验证轮换后的复杂任务、多个应用、长文本输入，以及 `Turn queue overflow` 在摘要轮换前偶发时的自动重试。
-- 实时模式下模型偶尔会在 UI 尚未跳转时提前 `done`（真实 `打开豆包发你好` 中出现，实际消息已发出，另截屏确认）；提示已补“先 wait 确认”，但还未做动作后的语义验收。
+- 画面变化检测只看整屏缩略图差异，不做 OCR/语义验收；若任务本来就不改变屏幕（如复制到剪贴板）而模型重复同一动作，可能被循环保护提前停止；此时重新发起任务即可。提前 `done` 的守卫是“最后一步画面没变时拒绝第一次 done”，并不能证明消息真的送达，只迫使模型再看一帧。
 - 屏幕画圈、文字气泡、简图/标注（M4 目标）。
 - 真正不影响用户系统指针的“独立光标”（目前 Agent 箭头是视觉层，点击仍移动系统指针）。
 - 多显示器、负坐标、不同 DPI 组合、管理员窗口。

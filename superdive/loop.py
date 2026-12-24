@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import io
+import json
 import threading
 import time
 from dataclasses import dataclass, field
@@ -10,6 +12,50 @@ from typing import Any, Callable
 from .actions import ActionError, normalize_action
 from .capture import Frame
 from .safety import blocked_reason
+
+
+_LOOP_GUARD_ACTIONS = {"click", "double_click", "type", "key", "launch", "scroll", "drag"}
+
+
+def _action_signature(action: dict[str, Any]) -> str | None:
+    """Identity of a state-changing action, ignoring model commentary."""
+
+    name = action.get("action")
+    if name not in _LOOP_GUARD_ACTIONS:
+        return None
+    payload = {k: v for k, v in action.items() if k not in ("thought", "summary")}
+    return name + ":" + json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+
+
+def _screens_visually_same(before: Frame, after: Frame) -> bool:
+    """True when two screenshots are effectively the same.
+
+    The JPEG digest changes for tiny things like a clock tick, so when the
+    digests differ we compare 64x40 grayscale thumbnails.  A meaningful UI
+    change (new message, dialog, page) moves the mean difference or changes
+    at least 0.2% of thumbnail pixels by >=16 levels; a clock tick does not.
+    Falls back to digest equality for synthetic frames that cannot be decoded.
+    """
+
+    if before.digest == after.digest:
+        return True
+    try:
+        from PIL import Image, ImageChops
+
+        with Image.open(io.BytesIO(before.jpeg)) as img:
+            left = img.convert("L").resize((64, 40))
+        with Image.open(io.BytesIO(after.jpeg)) as img:
+            right = img.convert("L").resize((64, 40))
+        diff = ImageChops.difference(left, right)
+        hist = diff.histogram()
+        total = sum(hist)
+        if total <= 0:
+            return True
+        changed = sum(hist[16:])
+        mean = sum(i * count for i, count in enumerate(hist)) / float(total)
+        return mean < 0.6 and (changed / float(total)) < 0.002
+    except Exception:
+        return before.digest == after.digest
 
 
 @dataclass
@@ -49,6 +95,12 @@ def run_task(
     stop_event = stop_event or threading.Event()
     history: list[dict[str, Any]] = []
     next_frame_not_before: float | None = None
+    previous_action: dict[str, Any] | None = None
+    last_executed_action: dict[str, Any] | None = None
+    last_observation_changed: bool | None = None
+    repeated_no_change_key: str | None = None
+    repeated_no_change_count = 0
+    done_guard_used = False
 
     def elapsed() -> float:
         return time.monotonic() - started
@@ -117,9 +169,36 @@ def run_task(
                 if stop_event.is_set():
                     return LoopResult("stopped", step - 1, "已急停", history, elapsed())
                 return LoopResult("error", step - 1, "等待新画面超时", history, elapsed())
-            frame = next_frame
             if stop_event.is_set():
                 return LoopResult("stopped", step - 1, "已急停", history, elapsed())
+            if previous_action is not None:
+                unchanged = _screens_visually_same(frame, next_frame)
+                last_observation_changed = not unchanged
+                if history:
+                    note = "[observation after previous action: %s]" % (
+                        "screen unchanged" if unchanged else "screen changed")
+                    prior = str(history[-1].get("result") or "")
+                    if note not in prior:
+                        history[-1]["result"] = (prior + " " + note).strip()
+                signature = _action_signature(previous_action)
+                if unchanged and signature is not None:
+                    if signature == repeated_no_change_key:
+                        repeated_no_change_count += 1
+                    else:
+                        repeated_no_change_key = signature
+                        repeated_no_change_count = 1
+                    if repeated_no_change_count >= 2:
+                        return LoopResult(
+                            "loop", step - 1,
+                            "连续 %d 次相同动作（%s）后画面没有变化，已停止以免循环。请检查是否点偏或控件无效。"
+                            % (repeated_no_change_count, previous_action.get("action")),
+                            history, elapsed(),
+                        )
+                else:
+                    repeated_no_change_key = None
+                    repeated_no_change_count = 0
+                previous_action = None
+            frame = next_frame
         if elapsed() >= max_seconds:
             return LoopResult("timeout", step - 1, "超过最长运行时间 %.0fs" % max_seconds, history, elapsed())
 
@@ -146,6 +225,22 @@ def run_task(
             continue
 
         if action["action"] == "done":
+            # A send/click/type often needs a moment before the UI shows its
+            # result. Reject the first "done" if the last state-changing action
+            # left the screen unchanged; ask the model to wait and verify.
+            if (not done_guard_used and last_observation_changed is False
+                    and last_executed_action is not None
+                    and _action_signature(last_executed_action) is not None):
+                done_guard_used = True
+                result = (
+                    "NEEDS_VERIFICATION: your previous action did not visibly change the screen. "
+                    "Do not claim done yet: use wait (0.5-1s) and inspect the next screenshot, "
+                    "or fix the action. Call done again only after seeing the intended result."
+                )
+                _notify(on_step, step=step, frame=frame, action_raw=raw, action=action, result=result,
+                        error="需要确认画面变化", **timing_fields(model_seconds, step_started))
+                history.append({"action": action, "result": result})
+                continue
             summary = action.get("summary", "done")
             result = "done: " + summary
             _notify(on_step, step=step, frame=frame, action_raw=raw, action=action, result=result, error=None,
@@ -173,6 +268,9 @@ def run_task(
         _notify(on_step, step=step, frame=frame, action_raw=raw, action=action, result=result, error=None,
                 **timing_fields(model_seconds, step_started))
         history.append({"action": action, "result": result})
+        previous_action = action
+        last_executed_action = action
+        done_guard_used = False
         if stop_event.is_set():
             return LoopResult("stopped", step, "已急停", history, elapsed())
         if elapsed() >= max_seconds:
