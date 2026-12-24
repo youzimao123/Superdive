@@ -284,6 +284,168 @@ def find_start_menu_shortcut(query: str, roots: list[Path] | None = None) -> Pat
     return finalists[0]
 
 
+_IGNORED_WINDOW_CLASSES = {
+    "Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd",
+    "Windows.UI.Core.CoreWindow", "ForegroundStaging",
+}
+
+
+def _list_candidate_windows() -> list[dict[str, Any]]:
+    """Visible, titled, non-trivial top-level windows belonging to other processes."""
+
+    if os.name != "nt":
+        return []
+    user32 = ctypes.windll.user32
+    user32.IsWindowVisible.argtypes = [wintypes.HWND]
+    user32.IsWindowVisible.restype = wintypes.BOOL
+    user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+    user32.GetWindowTextLengthW.restype = ctypes.c_int
+    user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    user32.GetWindowTextW.restype = ctypes.c_int
+    user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    user32.GetClassNameW.restype = ctypes.c_int
+    user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+    user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+    user32.GetWindowRect.restype = wintypes.BOOL
+    proc_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    user32.EnumWindows.argtypes = [proc_type, wintypes.LPARAM]
+    user32.EnumWindows.restype = wintypes.BOOL
+    found: list[dict[str, Any]] = []
+    own_pid = os.getpid()
+
+    def callback(hwnd: int, _lparam: int) -> bool:
+        try:
+            if not user32.IsWindowVisible(hwnd):
+                return True
+            length = int(user32.GetWindowTextLengthW(hwnd))
+            if length <= 0:
+                return True
+            title = ctypes.create_unicode_buffer(length + 2)
+            user32.GetWindowTextW(hwnd, title, length + 2)
+            if not title.value.strip():
+                return True
+            cls = ctypes.create_unicode_buffer(128)
+            user32.GetClassNameW(hwnd, cls, 128)
+            if cls.value in _IGNORED_WINDOW_CLASSES:
+                return True
+            pid = wintypes.DWORD()
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            if int(pid.value) == own_pid:
+                return True
+            rect = wintypes.RECT()
+            if not user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+                return True
+            width, height = int(rect.right - rect.left), int(rect.bottom - rect.top)
+            if width < 80 or height < 60:
+                return True
+            found.append({
+                "hwnd": int(hwnd), "title": title.value.strip(), "class": cls.value,
+                "pid": int(pid.value), "rect": (int(rect.left), int(rect.top), int(rect.right), int(rect.bottom)),
+                "area": width * height,
+            })
+        except Exception:
+            pass
+        return True
+
+    try:
+        user32.EnumWindows(proc_type(callback), 0)
+    except Exception:
+        pass
+    return found
+
+
+def _title_matches(title: str, hint: str) -> bool:
+    title_key, hint_key = title.strip().lower(), hint.strip().lower()
+    if not title_key or not hint_key:
+        return False
+    return hint_key in title_key or title_key in hint_key
+
+
+def _wait_for_launched_window(before: set[int], title_hint: str, timeout: float = 5.0) -> dict[str, Any] | None:
+    """Find the new main window (or an already-running window matching the app hint)."""
+
+    deadline = time.monotonic() + max(0.2, timeout)
+    started = time.monotonic()
+    best: dict[str, Any] | None = None
+    first_seen: float | None = None
+    hint_window: dict[str, Any] | None = None
+    while time.monotonic() < deadline:
+        windows = _list_candidate_windows()
+        new = [w for w in windows if w["hwnd"] not in before]
+        if new:
+            candidate = max(new, key=lambda w: w["area"])
+            if best is None or candidate["area"] > best["area"]:
+                best = candidate
+            if first_seen is None:
+                first_seen = time.monotonic()
+            if time.monotonic() - first_seen >= 0.45:
+                break
+        matches = [w for w in windows if _title_matches(w["title"], title_hint)]
+        if matches:
+            hint_window = max(matches, key=lambda w: w["area"])
+        if best is None and hint_window is not None and time.monotonic() - started >= 0.55:
+            return hint_window
+        time.sleep(0.12)
+    return best or hint_window
+
+
+def _activate_window(hwnd: int) -> bool:
+    """Bring a window to the foreground and make it the active window."""
+
+    if os.name != "nt":
+        return False
+    user32 = ctypes.windll.user32
+    kernel32 = ctypes.windll.kernel32
+    user32.IsIconic.argtypes = [wintypes.HWND]
+    user32.IsIconic.restype = wintypes.BOOL
+    user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+    user32.ShowWindow.restype = wintypes.BOOL
+    user32.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
+                                    ctypes.c_int, ctypes.c_int, wintypes.UINT]
+    user32.SetWindowPos.restype = wintypes.BOOL
+    user32.GetForegroundWindow.restype = wintypes.HWND
+    user32.GetForegroundWindow.argtypes = []
+    user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+    user32.AttachThreadInput.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.BOOL]
+    user32.AttachThreadInput.restype = wintypes.BOOL
+    user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+    user32.SetForegroundWindow.restype = wintypes.BOOL
+    user32.BringWindowToTop.argtypes = [wintypes.HWND]
+    user32.BringWindowToTop.restype = wintypes.BOOL
+    user32.SetActiveWindow.argtypes = [wintypes.HWND]
+    user32.SetActiveWindow.restype = wintypes.HWND
+    user32.SetFocus.argtypes = [wintypes.HWND]
+    user32.SetFocus.restype = wintypes.HWND
+    kernel32.GetCurrentThreadId.restype = wintypes.DWORD
+    try:
+        user32.ShowWindow(hwnd, 9 if user32.IsIconic(hwnd) else 5)  # SW_RESTORE / SW_SHOW
+        flags = 0x0001 | 0x0002 | 0x0040  # NOSIZE | NOMOVE | SHOWWINDOW
+        # Topmost->not-topmost is the classic foreground-lock-safe activation trick.
+        user32.SetWindowPos(hwnd, ctypes.c_void_p(-1), 0, 0, 0, 0, flags)
+        user32.SetWindowPos(hwnd, ctypes.c_void_p(-2), 0, 0, 0, 0, flags)
+        fg = user32.GetForegroundWindow()
+        dummy = wintypes.DWORD()
+        fg_tid = int(user32.GetWindowThreadProcessId(fg, ctypes.byref(dummy))) if fg else 0
+        current_tid = int(kernel32.GetCurrentThreadId())
+        attached = False
+        if fg_tid and fg_tid != current_tid:
+            attached = bool(user32.AttachThreadInput(current_tid, fg_tid, True))
+        try:
+            user32.SetForegroundWindow(hwnd)
+            user32.BringWindowToTop(hwnd)
+            user32.SetActiveWindow(hwnd)
+            user32.SetFocus(hwnd)
+        finally:
+            if attached:
+                user32.AttachThreadInput(current_tid, fg_tid, False)
+        time.sleep(0.15)
+        return int(user32.GetForegroundWindow() or 0) == int(hwnd)
+    except Exception:
+        return False
+
+
 # ---------------------------------------------------------------------------
 # Windows input execution
 # ---------------------------------------------------------------------------
@@ -488,12 +650,20 @@ class WindowsExecutor:
             shortcut = find_start_menu_shortcut(action["app"])
             if shortcut is None:
                 raise ActionError("no Start-menu shortcut matches %r (try a shorter app name such as 'WPS Office')" % action["app"])
+            before = {w["hwnd"] for w in _list_candidate_windows()}
             try:
                 os.startfile(str(shortcut))  # type: ignore[attr-defined]
             except OSError as exc:
                 raise OSError("could not launch shortcut %s: %s" % (shortcut.name, exc)) from exc
+            target = _wait_for_launched_window(before, action["app"])
+            if target is not None:
+                focused = _activate_window(target["hwnd"])
+                if focused:
+                    return "launched Start-menu shortcut %s and focused window %r" % (shortcut.name, target["title"])
+                return "launched Start-menu shortcut %s; window %r was found but could not be focused" % (
+                    shortcut.name, target["title"])
             time.sleep(0.35)
-            return "launched Start-menu shortcut %s" % shortcut.name
+            return "launched Start-menu shortcut %s (no visible app window became available yet)" % shortcut.name
         if name == "scroll":
             if "x" in action and "y" in action:
                 x, y = scale_point(action["x"], action["y"], frame)

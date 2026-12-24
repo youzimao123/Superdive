@@ -3,7 +3,7 @@
 > 一个 Windows 优先的开源「准实时桌面 computer-use 智能体」实验项目。
 > 目标：做出接近 OpenAI Skydive 体验的开源替代——持续看屏、随时接收指令、边看边操作。
 >
-> **当前状态：v0.2.4「M1 外壳 + M2 延迟切片」。** M1 已交付 Skydive 式顶部圆角输入条、观察框与 Agent 光标、一次性授权后默认直接执行、快捷键和托盘；M2 已接入 SSE 流式请求、增量解析、持久 HTTP 连接和每步计时。**OpenAI/Cooper 端点瓶颈是约 5 秒首 token 等待；切到 DeepSeek `deepseek-flash`（关闭思考）后实测只需约 1–2 秒/步。** v0.2.2 修复占位符导致输入变灰；v0.2.3 关闭 DeepSeek 默认思考模式避免空内容/半截 JSON；**v0.2.4 修复快速模型重复按 Win 的循环：动作后等待约 0.45 秒的稳定画面，并把“打开应用第一步必须 launch”写成硬规则。** 语音、屏幕画圈/标注还没做（见 [路线图](docs/ROADMAP.md)）。
+> **当前状态：v0.2.5「M1 外壳 + M2 延迟切片」。** M1 已交付 Skydive 式顶部圆角输入条、观察框与 Agent 光标、一次性授权后默认直接执行、快捷键和托盘；M2 已接入 SSE 流式请求、增量解析、持久 HTTP 连接和每步计时。**OpenAI/Cooper 端点瓶颈是约 5 秒首 token 等待；切到 DeepSeek `deepseek-flash`（关闭思考）后实测只需约 1–2 秒/步。** v0.2.2 修复输入变灰；v0.2.3 关闭 DeepSeek 默认思考避免空/半截 JSON；v0.2.4 加动作后稳定窗与 launch 优先规则；**v0.2.5 修复 launch 后应用窗口留在后台：启动后自动找到新窗口（或已运行的同名应用窗口）并切到前台**，避免模型对着被遮挡的浏览器乱点。语音、屏幕画圈/标注还没做（见 [路线图](docs/ROADMAP.md)）。
 
 ## 现在能做什么
 
@@ -12,6 +12,7 @@
 - **DeepSeek 兼容**：DeepSeek 官方端点的 `deepseek-flash` 是视觉模型，默认却开启思考模式，会先输出 `reasoning_content`（同样算 `max_tokens`），很容易把 260 token 吃光，导致“流式响应没有返回任何文本”或 JSON 只返回半截。v0.2.3 对 `api.deepseek.com` 自动附加 `thinking: {"type":"disabled"}`；判断依据是 Base URL 的域名，其他 OpenAI 兼容端点不会收到这个额外字段。想恢复思考模式可在 `.env` 设 `SUPERDIVE_THINKING=default`，此时官方 DeepSeek 端点的 `max_tokens` 会自动提高到至少 2048（留出 reasoning_content + JSON 的额度）；第三方 DeepSeek 代理可设 `SUPERDIVE_THINKING=disabled`。
 - **动作后 UI 稳定窗**：真实执行一个动作后，下一张给模型的截图必须是在动作结束约 0.45 秒之后才拍的。DeepSeek 每步只需约 1 秒；若不等待，下一帧可能还是开始菜单正在展开/收起的画面，模型会以为菜单没开又按 Win，形成无限循环（v0.2.4 的核心修复）。`wait` 动作后只额外等 0.05 秒，`move` 不额外等。
 - **动作**：模型每次返回一个 JSON 动作，支持 `click`、`double_click`、`move`、`type`、`key`、`launch`、`scroll`、`drag`、`wait`、`done`。`launch` 按开始菜单 `.lnk` 名称直接启动已安装软件（比如 `{"action":"launch","app":"WPS Office"}`），不再让模型去猜任务栏小图标。
+- **launch 会切前台**：启动前记录所有可见顶层窗口；`os.startfile` 后等待新出现的主窗口（若应用已在运行，则按应用名字匹配已有窗口标题），最多约 5 秒，然后用 `AttachThreadInput` + `SetForegroundWindow` + TOPMOST→NOTOPMOST 等方式激活并置前，返回 `focused window '…'`。v0.2.5 前只是启动，豆包窗口会停在 Edge 后面，模型看到并点击的其实是浏览器，于是“鼠标乱动”。
 - **坐标换算**：模型在缩略截图坐标里写坐标，执行时按比例换算到真实主屏（已处理 DPI 缩放）。
 - **安全默认**：CLI 不加 `--live` 时只做**一步预览**，不会动鼠标键盘；`--live` 会先要你输入 `yes` 确认。GUI 则是一次性授权后默认直接执行，`只预览，不操作` 保留为可选模式。
 - **急停**：live 时连按两次 **Esc** 立即停；也有 `--max-steps`、`--max-seconds` 上限。
@@ -169,6 +170,7 @@ SUPERDIVE_API_KEY=你的APIKey
 - 最新单实例真实运行 `gui-20261224-121046-411`：7 步，步间 6–8 秒，总约 42 秒；步耗时已写入 JSON 与主窗口 `[Xs]` 显示。
 - DeepSeek `deepseek-flash`（官方端点）延迟探针（v0.2.3，关闭思考）：1920 宽流式 1.67s（TTFB 0.95s，首 token 1.48s），同步 1.02s；agent 实际运行 `gui-20261224-124416-315` 7 步总约 13 秒。修复前流式出现空内容 / 半截 JSON，是思考 token 耗尽 `max_tokens`，不是网络或界面问题。
 - v0.2.4 真实探针：按 Win 后等稳定帧再让 DeepSeek 决策，返回「点击开始菜单搜索框」；点击后再次等稳定帧，DeepSeek 仍决定再按 Win —— 证明纯靠等帧不够，根因还包括它选了不可靠的“搜索框点击路径”。加固 prompt 后同一模型/同一屏：`打开豆包 → {"action":"launch","app":"豆包"}`、`打开WPS → {"action":"launch","app":"WPS Office"}`，不再走开始菜单。动作后稳定窗等机制保留。
+- v0.2.5 真实探针：豆包窗口被 Edge 遮挡时，`launch 豆包` 返回到焦点窗口「豆包」；把这张豆包在前台的截图交给 DeepSeek（历史含 launch），下一步返回 `{"action":"click","x":1000,"y":930}`（消息输入框），不再乱点被遮挡的 Edge 内容。
 - M1 GUI 冒烟（2026-12-24）：`tools/gui_smoketest.py` 通过——圆角顶部小框 idle/running/result 截图、观察框 + Agent 光标截图证据、覆盖层鼠标穿透（`WindowFromPoint` 命中下方窗口）、`WDA_EXCLUDEFROMCAPTURE` 成功排除覆盖层、一次性授权对话框自动接受、离线 mock 预览 → 点「执行任务」live（wait → done）、默认执行模式 live 后保持、顶部小框直接提交预览、模型设置弹窗、托盘创建成功、隐藏小框后 `WM_HOTKEY` 消息循环把它唤回。
 - 全局快捷键本机实际注册为 `Ctrl+Alt+Space`（`Ctrl+Shift+Space` 已被占用，走了回退档位）；托盘图标可用。
 - 单实例：重复启动第二次时不能拿到互斥量，会给已有实例发 `Local\SuperdiveSummon` 事件并退出；对应单元测试通过。
