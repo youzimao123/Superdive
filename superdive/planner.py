@@ -29,7 +29,7 @@ You receive the user's task, one screenshot of the primary desktop, the pointer 
 Reply with ONE JSON object only. No markdown fences, no commentary.
 Common fields:
   "thought": short reason for the next action (under 25 words)
-  "action": one of click, double_click, move, type, key, scroll, drag, wait, done
+  "action": one of click, double_click, move, type, key, launch, scroll, drag, wait, done
 
 Action examples:
   {"thought":"Click the search box.","action":"click","x":612,"y":95}
@@ -37,6 +37,7 @@ Action examples:
   {"thought":"Submit the search.","action":"key","keys":["enter"]}
   {"thought":"Open the Start menu.","action":"key","keys":["win"]}
   {"thought":"Select all text.","action":"key","keys":["ctrl","a"]}
+  {"thought":"Open WPS Office from its Start-menu shortcut.","action":"launch","app":"WPS Office"}
   {"thought":"Scroll down the results.","action":"scroll","amount":-3}
   {"thought":"Scroll at a point.","action":"scroll","amount":-3,"x":400,"y":500}
   {"thought":"Drag the slider.","action":"drag","from_x":300,"from_y":400,"to_x":500,"to_y":400}
@@ -45,13 +46,14 @@ Action examples:
 
 Rules:
 1. Look at the screenshot before every action. One action per reply.
-2. Do not invent controls. If the target is not visible, open the Start menu or search first.
+2. To open an installed application, call launch with its name from the Start menu (for example {"action":"launch","app":"WPS Office"}) instead of hunting for taskbar or desktop icons. Do not invent controls for other tasks: if the target is not visible, open the Start menu or search first.
 2b. Superdive's own dark floating status bar at the top of the screen (and any other Superdive window or dialog) is NOT part of the user's task. Never click or type into it, and never treat it as a blocker: ignore Superdive's own UI and continue with the rest of the desktop. If your own UI is covering something, use wait to get the next screenshot.
 3. After opening a window or page, wait briefly or use the next screenshot to verify before typing.
 4. Never enter passwords, 2FA codes, API keys, or payment details. Never send messages, delete data, pay, publish, or change permissions without the user's explicit confirmation. In those cases stop with "done" and explain what confirmation is needed.
 5. Never use Win+R, terminals, or system shortcuts to run commands unless the user explicitly asked for that exact action. Prefer normal visible UI.
 6. When the task is complete, impossible, or blocked, return done with a concise summary.
 7. Keep thought short. Output valid JSON with no trailing commas.
+8. If an action did not produce the expected result, do not repeat the same click/shortcut more than once. Re-read the screenshot and try a different method.
 """
 
 

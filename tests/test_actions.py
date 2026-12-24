@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
-from superdive.actions import ActionError, normalize_action, scale_point
+from superdive.actions import ActionError, find_start_menu_shortcut, normalize_action, scale_point
 from superdive.capture import Frame
 from superdive.safety import blocked_reason
 
@@ -70,6 +72,22 @@ class ActionTests(unittest.TestCase):
             normalize_action({"action": "screenshot_everything"})
         with self.assertRaises(ActionError):
             normalize_action("click")
+
+    def test_launch_action_and_start_menu_matching(self):
+        action = normalize_action({"action": "launch", "app": "WPS Office"})
+        self.assertEqual(action["action"], "launch")
+        self.assertEqual(action["app"], "WPS Office")
+        with self.assertRaises(ActionError):
+            normalize_action({"action": "launch"})
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "WPS Office.lnk").write_bytes(b"")
+            (root / "Keil uVision5.lnk").write_bytes(b"")
+            (root / "WPS PDF.lnk").write_bytes(b"")
+            self.assertEqual(find_start_menu_shortcut("WPS", [root]).name, "WPS Office.lnk")
+            self.assertEqual(find_start_menu_shortcut("wps office", [root]).name, "WPS Office.lnk")
+            self.assertEqual(find_start_menu_shortcut("Keil", [root]).name, "Keil uVision5.lnk")
+            self.assertIsNone(find_start_menu_shortcut("Photoshop", [root]))
 
 
 if __name__ == "__main__":

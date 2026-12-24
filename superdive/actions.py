@@ -5,8 +5,10 @@ from __future__ import annotations
 import ctypes
 import math
 import os
+import re
 import time
 from ctypes import wintypes
+from pathlib import Path
 from typing import Any
 
 from .capture import Frame
@@ -17,6 +19,7 @@ SUPPORTED_ACTIONS = (
     "move",
     "type",
     "key",
+    "launch",
     "scroll",
     "drag",
     "wait",
@@ -177,6 +180,14 @@ def normalize_action(payload: Any) -> dict[str, Any]:
         out["text"] = _text(payload, "text", MAX_TYPE_CHARS, required=True)
     elif name == "key":
         out["keys"] = _key_names(payload)
+    elif name == "launch":
+        if "app" in payload:
+            app = _text(payload, "app", 120, required=True)
+        elif "name" in payload:
+            app = _text(payload, "name", 120, required=True)
+        else:
+            raise ActionError("'app' is required for launch")
+        out["app"] = app.strip()
     elif name == "scroll":
         amount = _number(payload, "amount")
         if amount == 0:
@@ -212,6 +223,65 @@ def scale_point(x: float, y: float, frame: Frame) -> tuple[int, int]:
     sx = round(x * frame.screen_width / float(frame.width))
     sy = round(y * frame.screen_height / float(frame.height))
     return (max(0, min(frame.screen_width - 1, sx)), max(0, min(frame.screen_height - 1, sy)))
+
+
+def _start_menu_roots() -> list[Path]:
+    roots: list[Path] = []
+    appdata = os.environ.get("APPDATA")
+    programdata = os.environ.get("ProgramData")
+    if appdata:
+        roots.append(Path(appdata) / "Microsoft" / "Windows" / "Start Menu" / "Programs")
+    if programdata:
+        roots.append(Path(programdata) / "Microsoft" / "Windows" / "Start Menu" / "Programs")
+    return roots
+
+
+def _name_key(name: str) -> str:
+    return re.sub(r"[^\w]+", " ", name.lower()).strip()
+
+
+def find_start_menu_shortcut(query: str, roots: list[Path] | None = None) -> Path | None:
+    """Find the best Start-menu .lnk whose name matches a human app name (e.g. 'WPS')."""
+
+    wanted = _name_key(query)
+    if not wanted:
+        return None
+    candidates: list[tuple[int, Path]] = []
+    for root in (roots if roots is not None else _start_menu_roots()):
+        root = Path(root)
+        if not root.is_dir():
+            continue
+        try:
+            files = list(root.rglob("*"))
+        except OSError:
+            continue
+        for path in files:
+            if path.suffix.lower() != ".lnk":
+                continue
+            stem = _name_key(path.stem)
+            if not stem:
+                continue
+            stem_words = stem.split()
+            wanted_words = wanted.split()
+            if stem == wanted:
+                score = 100
+            elif wanted in stem_words:
+                score = 95
+            elif stem.startswith(wanted + " "):
+                score = 90
+            elif all(any(word.startswith(part) for word in stem_words) for part in wanted_words):
+                score = 80
+            elif wanted in stem:
+                score = 70
+            else:
+                continue
+            candidates.append((score, path))
+    if not candidates:
+        return None
+    best_score = max(score for score, _ in candidates)
+    finalists = [path for score, path in candidates if score == best_score]
+    finalists.sort(key=lambda p: (p.stem.lower(), len(p.stem), str(p).lower()))
+    return finalists[0]
 
 
 # ---------------------------------------------------------------------------
@@ -414,6 +484,16 @@ class WindowsExecutor:
         if name == "key":
             _press_combo(action["keys"])
             return "pressed " + "+".join(action["keys"])
+        if name == "launch":
+            shortcut = find_start_menu_shortcut(action["app"])
+            if shortcut is None:
+                raise ActionError("no Start-menu shortcut matches %r (try a shorter app name such as 'WPS Office')" % action["app"])
+            try:
+                os.startfile(str(shortcut))  # type: ignore[attr-defined]
+            except OSError as exc:
+                raise OSError("could not launch shortcut %s: %s" % (shortcut.name, exc)) from exc
+            time.sleep(0.35)
+            return "launched Start-menu shortcut %s" % shortcut.name
         if name == "scroll":
             if "x" in action and "y" in action:
                 x, y = scale_point(action["x"], action["y"], frame)

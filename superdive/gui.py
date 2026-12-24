@@ -38,6 +38,10 @@ RED = "#DC2626"
 DARK = "#0F172A"
 
 PLACEHOLDER = "例如：打开记事本，输入 hello"
+MAX_STEPS = 60
+MAX_SECONDS = 900.0
+SAMPLE_WIDTH = 1920
+SAMPLE_JPEG_QUALITY = 78
 
 
 def _make_hero(width: int = 430, height: int = 840) -> Image.Image:
@@ -122,7 +126,10 @@ class SuperdiveApp:
         self.run_button_text = tk.StringVar(value="开始预览（只看不动）")
         self.model_title = tk.StringVar(value="")
         self.model_sub = tk.StringVar(value="")
-        self.footer_text = tk.StringVar(value="连按两次 Esc 急停  ·  日志保存在 runs/  ·  先预览，确认后再执行")
+        self.footer_text = tk.StringVar(
+            value="连按两次 Esc 急停  ·  最多 %d 步 / %.0f 分钟  ·  日志在 runs/  ·  先预览再执行"
+            % (MAX_STEPS, MAX_SECONDS / 60)
+        )
         self._q: queue.Queue = queue.Queue()
         self.session_active = False
         self.stop_event: threading.Event | None = None
@@ -521,7 +528,7 @@ class SuperdiveApp:
             self.current_log.parent.mkdir(parents=True, exist_ok=True)
         except OSError:
             self.current_log = None
-        self.sampler = ScreenSampler(fps=2.0, max_width=1280, jpeg_quality=70)
+        self.sampler = ScreenSampler(fps=2.0, max_width=SAMPLE_WIDTH, jpeg_quality=SAMPLE_JPEG_QUALITY)
         self.kill_switch = None
         if preview:
             self.stop_event = threading.Event()
@@ -550,8 +557,8 @@ class SuperdiveApp:
                 task, planner, self.sampler,
                 executor=None if preview else WindowsExecutor(),
                 dry_run=preview,
-                max_steps=12,
-                max_seconds=120.0,
+                max_steps=MAX_STEPS,
+                max_seconds=MAX_SECONDS,
                 stop_event=self.stop_event,
                 on_step=lambda event: self._q.put(("step", event)),
             )
