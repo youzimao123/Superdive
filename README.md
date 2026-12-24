@@ -3,12 +3,13 @@
 > 一个 Windows 优先的开源「准实时桌面 computer-use 智能体」实验项目。
 > 目标：做出接近 OpenAI Skydive 体验的开源替代——持续看屏、随时接收指令、边看边操作。
 >
-> **当前状态：v0.2.2「M1 外壳 + M2 延迟切片」。** M1 已交付 Skydive 式顶部圆角输入条、观察框与 Agent 光标、一次性授权后默认直接执行、快捷键和托盘；M2 已接入 SSE 流式请求、增量解析、持久 HTTP 连接和每步计时，并用真实模型测了 1280/1920 截图与流式/非流式耗时。**实测瓶颈是服务商约 5 秒的首 token 等待**，换分辨率/流式只省零点几秒。v0.2.2 修复了顶部输入框占位符状态失步导致已输入文字变灰、按回车不运行的 bug（占位提示改为独立标签，Entry 只存真实输入）。语音、屏幕画圈/标注还没做（见 [路线图](docs/ROADMAP.md)）。
+> **当前状态：v0.2.3「M1 外壳 + M2 延迟切片」。** M1 已交付 Skydive 式顶部圆角输入条、观察框与 Agent 光标、一次性授权后默认直接执行、快捷键和托盘；M2 已接入 SSE 流式请求、增量解析、持久 HTTP 连接和每步计时。**OpenAI/Cooper 端点瓶颈是约 5 秒首 token 等待；切到 DeepSeek `deepseek-flash`（关闭思考）后实测只需约 1–2 秒/步。** v0.2.2 修复了顶部输入框占位符导致输入变灰的问题；v0.2.3 修复 DeepSeek 默认思考模式吃光 `max_tokens` 导致流式返回空内容/半截 JSON 的问题（对 DeepSeek 官方端点自动 `thinking: {"type":"disabled"}`）。语音、屏幕画圈/标注还没做（见 [路线图](docs/ROADMAP.md)）。
 
 ## 现在能做什么
 
 - **持续采样**：后台线程按 `--fps`（默认 2 帧/秒）截取主屏，只保留最新一帧，模型思考时画面也在持续更新。
 - **规划**：把任务、最新截图（JPEG）、鼠标位置和最近动作历史发给任意 **OpenAI 兼容的视觉模型**（Chat Completions + `image_url`）。默认 `stream:true`：SSE 流式读取、动作 JSON 一完整就先返回、不等 `[DONE]`；端点不支持流式时本次自动回退非流式，后续记住该端点。HTTP 连接跨步骤复用（减少重复 TLS/连接建立）。可用 `SUPERDIVE_STREAM=0` 关闭流式做 A/B。默认历史 4 条、`max_tokens=260`，prompt 要求更短 thought / 摘要与更短 wait。
+- **DeepSeek 兼容**：DeepSeek 官方端点的 `deepseek-flash` 是视觉模型，默认却开启思考模式，会先输出 `reasoning_content`（同样算 `max_tokens`），很容易把 260 token 吃光，导致“流式响应没有返回任何文本”或 JSON 只返回半截。v0.2.3 对 `api.deepseek.com` 自动附加 `thinking: {"type":"disabled"}`；判断依据是 Base URL 的域名，其他 OpenAI 兼容端点不会收到这个额外字段。想恢复思考模式可在 `.env` 设 `SUPERDIVE_THINKING=default`；第三方 DeepSeek 代理可设 `SUPERDIVE_THINKING=disabled`。
 - **动作**：模型每次返回一个 JSON 动作，支持 `click`、`double_click`、`move`、`type`、`key`、`launch`、`scroll`、`drag`、`wait`、`done`。`launch` 按开始菜单 `.lnk` 名称直接启动已安装软件（比如 `{"action":"launch","app":"WPS Office"}`），不再让模型去猜任务栏小图标。
 - **坐标换算**：模型在缩略截图坐标里写坐标，执行时按比例换算到真实主屏（已处理 DPI 缩放）。
 - **安全默认**：CLI 不加 `--live` 时只做**一步预览**，不会动鼠标键盘；`--live` 会先要你输入 `yes` 确认。GUI 则是一次性授权后默认直接执行，`只预览，不操作` 保留为可选模式。
@@ -161,10 +162,11 @@ SUPERDIVE_API_KEY=你的APIKey
 - 离线 mock live：`wait → done` 两步循环，日志与退出码正常。
 - HTTP 路径：本地 mock 模型收到两次带 `image_url` 的请求，模型回复被解析并执行到 `done`。
 - 真实输入自测：SendInput 点击自测窗口按钮成功；Unicode 输入 `hello Superdive 你好` 成功；`Ctrl+A` 全选后替换为 `hotkey works 快捷键正常` 成功。
-- 23 个单元测试全部通过（含 SSE 流式 planner 测试、单实例互斥/第二实例唤醒第一实例）。
+- 26 个单元测试全部通过（含 SSE 流式 planner、DeepSeek thinking 开关、单实例互斥/第二实例唤醒第一实例）。
 - 真实模型单步预览：当前配置的 `gpt-6.1-terra` 对「打开WPS」返回 `{"action":"launch","app":"WPS Office"}`；本机开始菜单解析出 `WPS Office.lnk`。
 - M2 真实延迟探针（2026-12-24，`tools/latency_probe.py`，任务「打开浏览器并搜索 deep seek」，DRY-RUN，每次仅 1 次采样）：1920 宽流式 5.36s vs 非流式 5.72s；1280 宽流式 6.53s vs 非流式 5.17s；流式 `ttfb_seconds` 约 5.16s，首 token 几乎等于整段完成。另测 `gpt-5.6-terra` 流式 5.03s、`gpt-6.1-sol` 5.51s。结论：**该端点主要是约 5 秒的首 token 等待，降分辨率或换同端点模型都没显著变快**；保留 1920 宽以维持图标识别准确度，流式仅作兼容与小幅收益。
 - 最新单实例真实运行 `gui-20261224-121046-411`：7 步，步间 6–8 秒，总约 42 秒；步耗时已写入 JSON 与主窗口 `[Xs]` 显示。
+- DeepSeek `deepseek-flash`（官方端点）延迟探针（v0.2.3，关闭思考）：1920 宽流式 1.67s（TTFB 0.95s，首 token 1.48s），同步 1.02s；agent 实际运行 `gui-20261224-124416-315` 7 步总约 13 秒。修复前流式出现空内容 / 半截 JSON，是思考 token 耗尽 `max_tokens`，不是网络或界面问题。
 - M1 GUI 冒烟（2026-12-24）：`tools/gui_smoketest.py` 通过——圆角顶部小框 idle/running/result 截图、观察框 + Agent 光标截图证据、覆盖层鼠标穿透（`WindowFromPoint` 命中下方窗口）、`WDA_EXCLUDEFROMCAPTURE` 成功排除覆盖层、一次性授权对话框自动接受、离线 mock 预览 → 点「执行任务」live（wait → done）、默认执行模式 live 后保持、顶部小框直接提交预览、模型设置弹窗、托盘创建成功、隐藏小框后 `WM_HOTKEY` 消息循环把它唤回。
 - 全局快捷键本机实际注册为 `Ctrl+Alt+Space`（`Ctrl+Shift+Space` 已被占用，走了回退档位）；托盘图标可用。
 - 单实例：重复启动第二次时不能拿到互斥量，会给已有实例发 `Local\SuperdiveSummon` 事件并退出；对应单元测试通过。

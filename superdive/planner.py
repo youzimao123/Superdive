@@ -155,6 +155,18 @@ class OpenAICompatiblePlanner:
             value = os.environ.get("SUPERDIVE_STREAM", "1").strip().lower()
             stream = value not in ("0", "false", "no", "off")
         self.stream = bool(stream)
+        # DeepSeek's deepseek-flash defaults to thinking mode, whose reasoning_content is
+        # returned separately and still consumes max_tokens. For a one-JSON-action-per-step
+        # desktop loop that causes empty/truncated content; disable thinking on DeepSeek's
+        # official endpoint by default. SUPERDIVE_THINKING=default restores provider defaults.
+        thinking = os.environ.get("SUPERDIVE_THINKING", "auto").strip().lower()
+        host = (urlsplit(self.base_url).hostname or "").lower()
+        if thinking in ("0", "off", "disabled", "none"):
+            self.send_thinking_disabled = True
+        elif thinking in ("auto", ""):
+            self.send_thinking_disabled = host == "api.deepseek.com" or host.endswith(".deepseek.com")
+        else:
+            self.send_thinking_disabled = False
         self._stream_fallback = False
         self._client_obj: httpx.Client | None = None
         self.name = f"openai-compatible:{model}"
@@ -214,7 +226,7 @@ class OpenAICompatiblePlanner:
     def _body(self, task: str, frame: Frame, history: list[dict[str, Any]], dry_run: bool,
               stream: bool) -> dict[str, Any]:
         data_url = "data:image/jpeg;base64," + base64.b64encode(frame.jpeg).decode("ascii")
-        return {
+        body = {
             "model": self.model,
             "messages": [
                 {"role": "system", "content": SYSTEM_PROMPT},
@@ -230,6 +242,9 @@ class OpenAICompatiblePlanner:
             "max_tokens": self.max_tokens,
             "stream": bool(stream),
         }
+        if self.send_thinking_disabled:
+            body["thinking"] = {"type": "disabled"}
+        return body
 
     @staticmethod
     def _extract_reply(data: Any) -> str:
@@ -277,8 +292,10 @@ class OpenAICompatiblePlanner:
         stream_body = dict(body)
         stream_body["stream"] = True
         parts: list[str] = []
+        reasoning_parts: list[str] = []
         plain: list[str] = []
         result: dict[str, Any] | None = None
+        finish_reason: str | None = None
         saw_sse = False
         try:
             with self._http().stream("POST", self.base_url + "/chat/completions",
@@ -335,7 +352,12 @@ class OpenAICompatiblePlanner:
                     if not choices:
                         continue
                     choice = choices[0] or {}
+                    if choice.get("finish_reason"):
+                        finish_reason = str(choice.get("finish_reason"))
                     delta = choice.get("delta") or {}
+                    reasoning_piece = extract_text(delta.get("reasoning_content"))
+                    if reasoning_piece:
+                        reasoning_parts.append(reasoning_piece)
                     piece = delta.get("content")
                     if piece is None:
                         piece = (choice.get("message") or {}).get("content")
@@ -382,6 +404,16 @@ class OpenAICompatiblePlanner:
                         saw_sse = False
         if not text:
             if saw_sse:
+                if reasoning_parts:
+                    raise PlannerError(
+                        "模型只返回了思考内容，没有最终 JSON（被 max_tokens 截断）。"
+                        "DeepSeek 请设置 SUPERDIVE_THINKING=disabled，或调大 max_tokens。"
+                    )
+                if finish_reason == "length":
+                    raise PlannerError(
+                        "流式响应在输出 JSON 前被 max_tokens 截断（finish_reason=length）。"
+                        "请调大 max_tokens 或关闭思考模式。"
+                    )
                 raise PlannerError("流式响应没有返回任何文本")
             raise _StreamFallback("streaming response had no SSE data")
         if "first_token_seconds" not in timing:

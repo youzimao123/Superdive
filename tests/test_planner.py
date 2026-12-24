@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import json
+import os
 import threading
 import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from unittest.mock import patch
 
 from superdive.capture import Frame
 from superdive.planner import OpenAICompatiblePlanner, PlannerFormatError, extract_text, parse_plan
@@ -156,6 +158,34 @@ class StreamingPlannerTests(unittest.TestCase):
         self.assertIn("complete_seconds", timing)
         self.assertIn("total_seconds", timing)
         self.assertGreaterEqual(timing["complete_seconds"], timing["first_token_seconds"])
+
+
+class ThinkingToggleTests(unittest.TestCase):
+    def test_deepseek_official_disables_thinking(self):
+        with patch.dict(os.environ, {"SUPERDIVE_THINKING": "auto"}):
+            planner = OpenAICompatiblePlanner(
+                base_url="https://api.deepseek.com/v1", model="deepseek-flash", api_key="test",
+            )
+            self.assertTrue(planner.send_thinking_disabled)
+            body = planner._body("task", make_frame(), [], True, stream=False)
+            self.assertEqual(body["thinking"], {"type": "disabled"})
+
+    def test_other_endpoint_does_not_get_deepseek_thinking_field(self):
+        with patch.dict(os.environ, {"SUPERDIVE_THINKING": "auto"}):
+            planner = OpenAICompatiblePlanner(
+                base_url="https://cooper-api.com/v1", model="gpt-6.1-terra", api_key="test",
+            )
+            self.assertFalse(planner.send_thinking_disabled)
+            body = planner._body("task", make_frame(), [], True, stream=False)
+            self.assertNotIn("thinking", body)
+
+    def test_env_can_restore_provider_thinking_default(self):
+        with patch.dict(os.environ, {"SUPERDIVE_THINKING": "default"}):
+            planner = OpenAICompatiblePlanner(
+                base_url="https://api.deepseek.com/v1", model="deepseek-flash", api_key="test",
+            )
+            self.assertFalse(planner.send_thinking_disabled)
+            self.assertNotIn("thinking", planner._body("task", make_frame(), [], True, stream=False))
 
 
 if __name__ == "__main__":

@@ -2,7 +2,7 @@
 
 目标：在 Windows 上独立运行的 **OpenAI Skydive 高保真复刻**——顶部常驻输入条、边看边做、随时打断改向、屏幕教学层；自有品牌与实现，不使用官方闭源服务或资源。
 
-当前状态：**v0.2.2：M1 外壳已完成；M2 已交付流式/计时/延迟诊断切片，速度瓶颈定位为服务商约 5 秒首 token 等待；修复顶部输入框占位符状态 bug。**
+当前状态：**v0.2.3：M1 外壳；M2 流式/计时/延迟诊断；已支持 DeepSeek `deepseek-flash`（自动关闭思考模式避免空/截断 JSON），并修复顶部输入框占位符 bug。**
 
 ## 已完成
 
@@ -47,6 +47,13 @@
 - [x] 占位提示改为独立 overlay Label，不再作为 Entry 的真实文本；Entry 内容永远是用户输入且为白色
 - [x] 已输入文字不会再被 `_placeholder_active` 误判为空而拒绝提交；清空后占位提示自动恢复
 - [x] GUI 冒烟测试增加真实文本 / 占位隐藏 / 颜色回归检查
+
+### v0.2.3 DeepSeek 兼容修复（2026-12-24）
+
+- [x] 对 DeepSeek 官方端点自动发送 `thinking: {"type":"disabled"}`；其他端点不加该字段
+- [x] `SUPERDIVE_THINKING=default` 可恢复思考模式；`SUPERDIVE_THINKING=disabled` 可给第三方 DeepSeek 代理关闭思考
+- [x] 识别 `reasoning_content` 和 `finish_reason=length`：思考吃光额度时给出明确报错，不再只显示空流/半截 JSON
+- [x] DeepSeek 实测：关闭思考后流式 1.67s / 同步 1.02s（1920 宽，单次预览），agent 7 步总约 13 秒
 
 ## 下一步
 
