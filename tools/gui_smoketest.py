@@ -75,6 +75,19 @@ def main() -> int:
     results["tray_available"] = bool(app.tray is not None and app.tray.available)
     if tb is not None:
         grab(tb.win, out / "gui-smoke-topbar.png")
+        # Regression: typed text is real Entry content (white), never grey placeholder text.
+        tb.entry_var.set("打开")
+        root.update()
+        results["placeholder_real_text"] = tb._task_text()
+        results["gray_input_fixed"] = (
+            tb._task_text() == "打开"
+            and not tb.placeholder_label.winfo_ismapped()
+            and str(tb.entry.cget("fg")).upper() == "#F8FAFC"
+        )
+        results["placeholder_hidden_when_typed"] = not bool(tb.placeholder_label.winfo_ismapped())
+        tb.entry_var.set("")
+        root.update()
+        results["placeholder_visible_when_empty"] = bool(tb.placeholder_label.winfo_ismapped())
 
     # 0) M1 proof: observation border + agent cursor (capture exclusion temporarily lifted for the screenshot).
     overlay_proof = False
@@ -148,9 +161,7 @@ def main() -> int:
     root.update()
     app.preview_only.set(True)
     app._on_mode_toggle()
-    tb._placeholder_active = False
     tb.entry_var.set("顶部小框预览测试")
-    tb.entry.configure(fg="#F8FAFC")
     tb._submit()
     root.update()
     wait_session(app, root)
@@ -183,6 +194,9 @@ def main() -> int:
           "visible_during_run=", results["overlay_visible_during_run"])
     print("HOTKEY:", results["hotkey_label"], "posted=", results["hotkey_posted"], "restored=", results["hotkey_restored"])
     print("TRAY:", results["tray_available"])
+    print("PLACEHOLDER:", "real_text=", results.get("placeholder_real_text"),
+          "gray_input_fixed=", results.get("gray_input_fixed"),
+          "placeholder_hidden_when_typed=", results.get("placeholder_hidden_when_typed"))
     print("PREVIEW:", results["preview_status"], "button=", results["preview_execute_button"])
     print("PREVIEW TEXT:", results["preview_result_text"])
     print("LIVE:", results["live_status"], "bar_captured=", captured_bar, "button=", results["live_new_task_button"],
@@ -204,6 +218,8 @@ def main() -> int:
         and results["hotkey_posted"]
         and results["hotkey_restored"]
         and results["tray_available"]
+        and results["gray_input_fixed"]
+        and results["placeholder_visible_when_empty"]
         and results["preview_status"] == "preview"
         and results["preview_execute_button"] == "执行任务"
         and results["live_status"] == "done"

@@ -952,7 +952,7 @@ class TopBar:
         screen_w = self.win.winfo_screenwidth()
         self.win.geometry("%dx%d+%d+%d" % (self.WIDTH, self.HEIGHT, max(0, (screen_w - self.WIDTH) // 2), 12))
         self._icon = ImageTk.PhotoImage(_make_icon(26))
-        self._placeholder_active = True
+        self._placeholder_visible = False
         self._pulse_on = False
         self._pulse_phase = 0
         self._menu: tk.Menu | None = None
@@ -1020,9 +1020,16 @@ class TopBar:
         )
         self.entry.pack(side="left", fill="x", expand=True, padx=(8, 6), ipady=5)
         self.entry.bind("<Return>", self._submit)
-        self.entry.bind("<FocusIn>", self._entry_focus_in)
-        self.entry.bind("<FocusOut>", self._entry_focus_out)
-        self._set_placeholder()
+        # The placeholder is a separate overlay label, never text inside the Entry.
+        # Entry content is always the user's actual task (white), so focus quirks cannot
+        # leave typed text grey or make _task_text() think the field is still empty.
+        self.placeholder_label = tk.Label(
+            frame, text=self.PLACEHOLDER, bg="#1E293B", fg="#64748B", anchor="w",
+            font=self.app._f(13), cursor="xterm",
+        )
+        self.placeholder_label.bind("<Button-1>", self._focus_entry)
+        self.entry_var.trace_add("write", self._sync_placeholder)
+        self._sync_placeholder()
 
     def _build_running(self) -> None:
         frame = tk.Frame(self.container, bg=DARK)
@@ -1106,7 +1113,6 @@ class TopBar:
             return
         if not self.app.session_active:
             self.entry_var.set("")
-            self._set_placeholder()
             self.show_idle(focus=True)
 
     def _pulse_dot(self) -> None:
@@ -1126,23 +1132,30 @@ class TopBar:
         frame.pack(fill="both", expand=True)
 
     # ----------------------------------------------------------- placeholder
-    def _set_placeholder(self) -> None:
-        self.entry_var.set(self.PLACEHOLDER)
-        self.entry.configure(fg="#64748B")
-        self._placeholder_active = True
-
-    def _entry_focus_in(self, _event=None) -> None:
-        if self._placeholder_active:
-            self.entry_var.set("")
-            self.entry.configure(fg="#F8FAFC")
-            self._placeholder_active = False
-
-    def _entry_focus_out(self, _event=None) -> None:
-        if not self.entry_var.get().strip():
-            self._set_placeholder()
-
     def _task_text(self) -> str:
-        return "" if self._placeholder_active else self.entry_var.get().strip()
+        return self.entry_var.get().strip()
+
+    def _focus_entry(self, _event=None) -> str:
+        try:
+            self.entry.focus_set()
+            self.entry.icursor("end")
+        except tk.TclError:
+            pass
+        return "break"
+
+    def _sync_placeholder(self, *_args: Any) -> None:
+        if not hasattr(self, "placeholder_label"):
+            return
+        should_show = not self.entry_var.get().strip()
+        try:
+            if should_show and not self._placeholder_visible:
+                self.placeholder_label.place(in_=self.entry, relx=0.0, rely=0.5, x=6, anchor="w")
+                self._placeholder_visible = True
+            elif not should_show and self._placeholder_visible:
+                self.placeholder_label.place_forget()
+                self._placeholder_visible = False
+        except tk.TclError:
+            pass
 
     def _submit(self, _event=None) -> str:
         if self.app.session_active:
@@ -1215,7 +1228,6 @@ class TopBar:
 
     def _new_task(self) -> None:
         self.entry_var.set("")
-        self._set_placeholder()
         self.show_idle(focus=True)
 
     def _execute_from_preview(self) -> None:
