@@ -78,19 +78,16 @@ def main() -> int:
     root.update()
     results["preview_status"] = app.last_result.status if app.last_result else None
     results["preview_log"] = app.log_text.get("1.0", "end-1c").strip()
+    results["preview_execute_button"] = str(tb.continue_btn.cget("text"))
+    results["preview_result_text"] = tb.result_var.get()
     grab(root, out / "gui-smoke-preview.png")
+    grab(tb.win, out / "gui-smoke-topbar-preview-result.png")
 
-    # 2) Live run submitted from the persistent top bar (slow mock planner for screenshots).
+    # 2) One-click "执行任务" from the preview result -> live run (slow mock for screenshots).
     original_ask = gui.messagebox.askyesno
     gui.messagebox.askyesno = lambda *a, **k: True
     app._make_planner = lambda *a, **k: SlowMockPlanner()
-    app.preview_only.set(False)
-    app._on_mode_toggle()
-    tb.show_idle()
-    tb._placeholder_active = False
-    tb.entry_var.set("GUI 自测：只等待，不输入")
-    tb.entry.configure(fg="#F8FAFC")
-    tb._submit()
+    tb.continue_btn.invoke()
     root.update()
     captured_bar = False
     deadline = time.time() + 15
@@ -103,12 +100,30 @@ def main() -> int:
             captured_bar = True
         time.sleep(0.03)
     root.update()
-    gui.messagebox.askyesno = original_ask
     results["live_status"] = app.last_result.status if app.last_result else None
     results["live_captured_bar"] = captured_bar
     results["live_log"] = app.log_text.get("1.0", "end-1c").strip()
+    results["live_new_task_button"] = str(tb.continue_btn.cget("text"))
+    results["preview_only_after_live"] = bool(app.preview_only.get())
     grab(tb.win, out / "gui-smoke-topbar-result.png")
     grab(root, out / "gui-smoke-live-result.png")
+
+    # 2b) Back to idle, submit a preview directly from the top bar entry.
+    tb.continue_btn.invoke()
+    root.update()
+    tb._placeholder_active = False
+    tb.entry_var.set("顶部小框预览测试")
+    tb.entry.configure(fg="#F8FAFC")
+    tb._submit()
+    root.update()
+    deadline = time.time() + 15
+    while app.session_active and time.time() < deadline:
+        root.update()
+        time.sleep(0.03)
+    root.update()
+    gui.messagebox.askyesno = original_ask
+    results["topbar_submit_status"] = app.last_result.status if app.last_result else None
+    results["topbar_submit_text"] = tb.result_var.get()
 
     # 3) Settings dialog opens and closes cleanly.
     app.open_settings()
@@ -120,8 +135,11 @@ def main() -> int:
         dialogs[0].destroy()
     root.update()
 
-    print("PREVIEW:", results["preview_status"])
-    print("LIVE:", results["live_status"], "bar_captured=", captured_bar)
+    print("PREVIEW:", results["preview_status"], "button=", results["preview_execute_button"])
+    print("PREVIEW TEXT:", results["preview_result_text"])
+    print("LIVE:", results["live_status"], "bar_captured=", captured_bar, "button=", results["live_new_task_button"])
+    print("PREVIEW ONLY AFTER LIVE:", results["preview_only_after_live"])
+    print("TOPBAR SUBMIT:", results["topbar_submit_status"], "text=", results["topbar_submit_text"])
     print("TOPBAR:", results["topbar_exists"])
     print("SETTINGS_DIALOGS:", results["settings_dialogs"])
     print("--- preview log ---")
@@ -131,8 +149,12 @@ def main() -> int:
     ok = (
         results["preview_status"] == "preview"
         and results["topbar_exists"]
+        and results["preview_execute_button"] == "执行任务"
         and results["live_status"] == "done"
         and captured_bar
+        and results["live_new_task_button"] == "新任务"
+        and results["preview_only_after_live"]
+        and results["topbar_submit_status"] == "preview"
         and results["settings_dialogs"] == 1
     )
     root.destroy()

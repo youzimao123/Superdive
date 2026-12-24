@@ -131,6 +131,7 @@ class SuperdiveApp:
         self.topbar: TopBar | None = None
         self._main_was_visible = True
         self._last_step_summary = ""
+        self._last_task = ""
         self.current_log: Path | None = None
         self.last_result: LoopResult | None = None
 
@@ -504,6 +505,7 @@ class SuperdiveApp:
     def _start_session(self, task: str, planner: Any, preview: bool) -> None:
         self._main_was_visible = bool(self.root.winfo_viewable())
         self._last_step_summary = ""
+        self._last_task = task
         self.session_active = True
         self.last_result = None
         self.run_button.configure(state="disabled", bg="#93C5FD" if preview else "#FCA5A5", cursor="arrow")
@@ -623,6 +625,8 @@ class SuperdiveApp:
             self.kill_switch = None
         self.session_active = False
         self.stop_event = None
+        if not self.preview_only.get():
+            self.preview_only.set(True)
         self.run_button.configure(state="normal", cursor="hand2")
         self.settings_button.configure(state="normal")
         self._on_mode_toggle()
@@ -645,7 +649,7 @@ class SuperdiveApp:
             self._append_output("\n预览结束：没有执行任何鼠标或键盘动作。\n")
             if result.message and result.message not in ("这是模型建议的下一步；加 --live 才会真正执行。",):
                 self._append_output(result.message + "\n")
-            bar_text = "预览：%s" % (self._last_step_summary or "已完成（未执行任何操作）")
+            bar_text = "仅预览·未执行：%s" % (self._last_step_summary or "未执行任何操作")
         elif result.status == "stopped":
             self._append_output("\n已急停（%d 步）。\n" % result.steps)
             bar_text = "已急停（%d 步）" % result.steps
@@ -666,7 +670,7 @@ class SuperdiveApp:
         if self.current_log is not None:
             self._append_output("日志：%s\n" % self.current_log)
         if self.topbar is not None:
-            self.topbar.show_result(bar_text or "任务结束", ok=bar_ok)
+            self.topbar.show_result(bar_text or "任务结束", ok=bar_ok, preview=(result.status == "preview"))
 
     def _finish_error(self, exc: Exception) -> None:
         self._cleanup_session()
@@ -812,7 +816,7 @@ class TopBar:
         self._flat_button(frame, "退出", self.app.quit_app, pad=8).pack(side="right", padx=(0, 10))
         self._flat_button(frame, "展开", self.app.show_main_window, pad=8).pack(side="right")
         self.continue_btn = tk.Button(
-            frame, text="继续", command=self._continue, bg="#1E293B", fg="#E2E8F0", activebackground="#334155",
+            frame, text="新任务", command=self._new_task, bg="#1E293B", fg="#E2E8F0", activebackground="#334155",
             activeforeground="#FFFFFF", relief="flat", bd=0, highlightthickness=0, padx=12, pady=4,
             cursor="hand2", font=self.app._f(11, "bold"),
         )
@@ -885,9 +889,15 @@ class TopBar:
     def set_status(self, text: str) -> None:
         self.run_status_var.set(text)
 
-    def show_result(self, text: str, ok: bool = True) -> None:
+    def show_result(self, text: str, ok: bool = True, preview: bool = False) -> None:
         self.result_var.set(_shorten(text, 72))
         self.result_dot.itemconfigure(self._result_oval, fill="#22C55E" if ok else "#F87171")
+        if preview:
+            self.continue_btn.configure(text="执行任务", command=self._execute_from_preview, bg=PRIMARY,
+                                        fg="#FFFFFF", activebackground=PRIMARY_DARK, activeforeground="#FFFFFF")
+        else:
+            self.continue_btn.configure(text="新任务", command=self._new_task, bg="#1E293B",
+                                        fg="#E2E8F0", activebackground="#334155", activeforeground="#FFFFFF")
         self._show_frame(self.result_frame)
         self.win.lift()
 
@@ -901,10 +911,23 @@ class TopBar:
             except tk.TclError:
                 pass
 
-    def _continue(self) -> None:
+    def _new_task(self) -> None:
         self.entry_var.set("")
         self._set_placeholder()
         self.show_idle(focus=True)
+
+    def _execute_from_preview(self) -> None:
+        if self.app.session_active:
+            return
+        task = self.app._last_task
+        if not task:
+            return
+        self.app.preview_only.set(False)
+        self.app._on_mode_toggle()
+        started = self.app.start_task_from_bar(task, False)
+        if not started:
+            self.app.preview_only.set(True)
+            self.app._on_mode_toggle()
 
     def destroy(self) -> None:
         try:
