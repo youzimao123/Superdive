@@ -128,6 +128,7 @@ class SuperdiveApp:
         self.stop_event: threading.Event | None = None
         self.kill_switch: KillSwitch | None = None
         self.sampler: ScreenSampler | None = None
+        self._pending_after: str | None = None
         self.topbar: TopBar | None = None
         self._main_was_visible = True
         self._last_step_summary = ""
@@ -521,7 +522,6 @@ class SuperdiveApp:
         except OSError:
             self.current_log = None
         self.sampler = ScreenSampler(fps=2.0, max_width=1280, jpeg_quality=70)
-        self.sampler.start()
         self.kill_switch = None
         if preview:
             self.stop_event = threading.Event()
@@ -533,6 +533,14 @@ class SuperdiveApp:
             self.topbar.begin_run(planner.name, preview)
         if self._main_was_visible:
             self.root.withdraw()
+        # Let Tk repaint and the native confirmation dialog fully disappear before the first frame.
+        self._pending_after = self.root.after(700, self._launch_worker, task, planner, preview)
+
+    def _launch_worker(self, task: str, planner: Any, preview: bool) -> None:
+        self._pending_after = None
+        if not self.session_active or self.sampler is None or self.stop_event is None:
+            return
+        self.sampler.start()
         worker = threading.Thread(target=self._worker, args=(task, planner, preview), daemon=True, name="superdive-gui-worker")
         worker.start()
 
@@ -611,6 +619,12 @@ class SuperdiveApp:
                 pass
 
     def _cleanup_session(self) -> None:
+        if self._pending_after is not None:
+            try:
+                self.root.after_cancel(self._pending_after)
+            except Exception:
+                pass
+            self._pending_after = None
         if self.sampler is not None:
             try:
                 self.sampler.stop()
