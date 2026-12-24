@@ -739,6 +739,11 @@ class SuperdiveApp:
         action = event.get("action") or event.get("action_raw")
         error = event.get("error")
         frame = event.get("frame")
+        try:
+            model_secs = float(event.get("model_seconds") or 0.0)
+            step_secs = float(event.get("step_seconds") or 0.0)
+        except (TypeError, ValueError):
+            model_secs, step_secs = 0.0, 0.0
         if error and event.get("action_raw") is None:
             line = "[%02d] 模型错误：%s" % (step, error)
             self._last_step_summary = "模型错误：" + str(error)
@@ -753,6 +758,10 @@ class SuperdiveApp:
                 step, _action_summary(action), thought or event.get("result", ""))
             if self.topbar is not None:
                 self.topbar.set_status(_shorten(self._last_step_summary, 100))
+        if step_secs > 0:
+            line += "   [%.1fs]" % step_secs
+            if self._last_step_summary:
+                self._last_step_summary += " · %.1fs" % step_secs
         if self.overlay is not None and frame is not None and isinstance(action, dict):
             target = None
             name = action.get("action")
@@ -777,6 +786,8 @@ class SuperdiveApp:
                 "screen_size": [frame.screen_width, frame.screen_height] if frame is not None else None,
                 "action": event.get("action"), "action_raw": event.get("action_raw"),
                 "result": event.get("result", ""), "error": event.get("error"),
+                "model_seconds": round(model_secs, 3), "step_seconds": round(step_secs, 3),
+                "planner_timing": event.get("planner_timing"),
             }
             try:
                 with self.current_log.open("a", encoding="utf-8") as handle:

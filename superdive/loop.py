@@ -51,17 +51,28 @@ def run_task(
     def elapsed() -> float:
         return time.monotonic() - started
 
+    def timing_fields(model_seconds: float, step_started: float) -> dict[str, Any]:
+        return {
+            "model_seconds": round(model_seconds, 3),
+            "step_seconds": round(time.monotonic() - step_started, 3),
+            "planner_timing": getattr(planner, "last_timing", None),
+        }
+
     frame: Frame | None = sampler.latest(timeout=6.0)
     if frame is None:
         detail = getattr(sampler, "last_error", None) or "未采集到画面"
         return LoopResult("error", 0, "截屏失败：%s" % detail, history, elapsed())
 
     if dry_run:
+        plan_started = time.monotonic()
         try:
             raw = planner.plan(task, frame, [], dry_run=True)
         except Exception as exc:
-            _notify(on_step, step=1, frame=frame, action_raw=None, action=None, result="", error=str(exc))
+            model_seconds = time.monotonic() - plan_started
+            _notify(on_step, step=1, frame=frame, action_raw=None, action=None, result="", error=str(exc),
+                    **timing_fields(model_seconds, plan_started))
             return LoopResult("error", 1, "模型调用失败：%s" % exc, history, elapsed())
+        model_seconds = time.monotonic() - plan_started
         action = None
         error = None
         try:
@@ -85,6 +96,7 @@ def run_task(
             action=action,
             result=result,
             error=error,
+            **timing_fields(model_seconds, plan_started),
         )
         history.append({"action": action if action is not None else raw, "result": result})
         return LoopResult("preview", 1, message, history, elapsed())
@@ -105,11 +117,16 @@ def run_task(
         if elapsed() >= max_seconds:
             return LoopResult("timeout", step - 1, "超过最长运行时间 %.0fs" % max_seconds, history, elapsed())
 
+        step_started = time.monotonic()
+        plan_started = step_started
         try:
             raw = planner.plan(task, frame, history, dry_run=False)
         except Exception as exc:
-            _notify(on_step, step=step, frame=frame, action_raw=None, action=None, result="", error=str(exc))
+            model_seconds = time.monotonic() - plan_started
+            _notify(on_step, step=step, frame=frame, action_raw=None, action=None, result="", error=str(exc),
+                    **timing_fields(model_seconds, step_started))
             return LoopResult("error", step, "模型调用失败：%s" % exc, history, elapsed())
+        model_seconds = time.monotonic() - plan_started
         if stop_event.is_set():
             return LoopResult("stopped", step - 1, "已急停", history, elapsed())
 
@@ -117,21 +134,24 @@ def run_task(
             action = normalize_action(raw)
         except ActionError as exc:
             result = "REJECTED: " + str(exc)
-            _notify(on_step, step=step, frame=frame, action_raw=raw, action=None, result=result, error=str(exc))
+            _notify(on_step, step=step, frame=frame, action_raw=raw, action=None, result=result, error=str(exc),
+                    **timing_fields(model_seconds, step_started))
             history.append({"action": raw, "result": result})
             continue
 
         if action["action"] == "done":
             summary = action.get("summary", "done")
             result = "done: " + summary
-            _notify(on_step, step=step, frame=frame, action_raw=raw, action=action, result=result, error=None)
+            _notify(on_step, step=step, frame=frame, action_raw=raw, action=action, result=result, error=None,
+                    **timing_fields(model_seconds, step_started))
             history.append({"action": action, "result": result})
             return LoopResult("done", step, summary, history, elapsed())
 
         reason = blocked_reason(action)
         if reason is not None:
             result = "BLOCKED: " + reason
-            _notify(on_step, step=step, frame=frame, action_raw=raw, action=action, result=result, error=reason)
+            _notify(on_step, step=step, frame=frame, action_raw=raw, action=action, result=result, error=reason,
+                    **timing_fields(model_seconds, step_started))
             history.append({"action": action, "result": result})
             continue
 
@@ -139,11 +159,13 @@ def run_task(
             result = executor.execute(action, frame, stop_event)
         except Exception as exc:
             result = "ERROR: %s: %s" % (type(exc).__name__, exc)
-            _notify(on_step, step=step, frame=frame, action_raw=raw, action=action, result=result, error=str(exc))
+            _notify(on_step, step=step, frame=frame, action_raw=raw, action=action, result=result, error=str(exc),
+                    **timing_fields(model_seconds, step_started))
             history.append({"action": action, "result": result})
             continue
 
-        _notify(on_step, step=step, frame=frame, action_raw=raw, action=action, result=result, error=None)
+        _notify(on_step, step=step, frame=frame, action_raw=raw, action=action, result=result, error=None,
+                **timing_fields(model_seconds, step_started))
         history.append({"action": action, "result": result})
         if stop_event.is_set():
             return LoopResult("stopped", step, "已急停", history, elapsed())

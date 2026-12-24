@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 import re
 import time
 from typing import Any
@@ -11,6 +12,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from . import __version__
 from .capture import Frame
 
 
@@ -28,7 +30,7 @@ You receive the user's task, one screenshot of the primary desktop, the pointer 
 
 Reply with ONE JSON object only. No markdown fences, no commentary.
 Common fields:
-  "thought": short reason for the next action (under 25 words)
+  "thought": short reason for the next action (under 12 words; no filler)
   "action": one of click, double_click, move, type, key, launch, scroll, drag, wait, done
 
 Action examples:
@@ -52,8 +54,9 @@ Rules:
 4. Never enter passwords, 2FA codes, API keys, or payment details. Never send messages, delete data, pay, publish, or change permissions without the user's explicit confirmation. In those cases stop with "done" and explain what confirmation is needed.
 5. Never use Win+R, terminals, or system shortcuts to run commands unless the user explicitly asked for that exact action. Prefer normal visible UI.
 6. When the task is complete, impossible, or blocked, return done with a concise summary.
-7. Keep thought short. Output valid JSON with no trailing commas.
+7. Keep thought under 12 words and done summaries under 80 characters. Output valid JSON with no trailing commas.
 8. If an action did not produce the expected result, do not repeat the same click/shortcut more than once. Re-read the screenshot and try a different method.
+9. Use the shortest wait that lets the UI react (0.3-0.8s is usually enough); avoid 2s waits unless the app really needs it.
 """
 
 
@@ -122,6 +125,10 @@ class MockPlanner:
         return dict(self._steps[index])
 
 
+class _StreamFallback(Exception):
+    """Internal: retry this request as plain JSON because the endpoint did not stream."""
+
+
 class OpenAICompatiblePlanner:
     """Calls an OpenAI-compatible Chat Completions endpoint that accepts image_url content."""
 
@@ -132,9 +139,10 @@ class OpenAICompatiblePlanner:
         model: str,
         api_key: str,
         timeout: float = 60.0,
-        history_limit: int = 6,
-        max_tokens: int = 400,
+        history_limit: int = 4,
+        max_tokens: int = 260,
         temperature: float = 0.2,
+        stream: bool | None = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.model = model
@@ -143,16 +151,24 @@ class OpenAICompatiblePlanner:
         self.history_limit = int(history_limit)
         self.max_tokens = int(max_tokens)
         self.temperature = float(temperature)
+        if stream is None:
+            value = os.environ.get("SUPERDIVE_STREAM", "1").strip().lower()
+            stream = value not in ("0", "false", "no", "off")
+        self.stream = bool(stream)
+        self._stream_fallback = False
+        self._client_obj: httpx.Client | None = None
         self.name = f"openai-compatible:{model}"
         self.last_text: str | None = None
         self.last_usage: dict[str, Any] | None = None
+        self.last_timing: dict[str, Any] = {}
+        self.last_stream: bool | None = None
 
     def _prompt_text(self, task: str, frame: Frame, history: list[dict[str, Any]], dry_run: bool) -> str:
         lines: list[str] = []
         start = max(0, len(history) - self.history_limit)
         for i, item in enumerate(history[start:], start=start + 1):
             action = json.dumps(item.get("action", {}), ensure_ascii=False)
-            result = str(item.get("result", ""))[:300]
+            result = str(item.get("result", ""))[:220]
             lines.append("- step %d: action=%s result=%s" % (i, action, result))
         history_text = "\n".join(lines) if lines else "(no actions yet)"
         pointer = frame.pointer_in_screenshot()
@@ -169,9 +185,36 @@ class OpenAICompatiblePlanner:
         parts.append("Choose the single best next action. Reply with one JSON object only.")
         return "\n".join(parts)
 
-    def plan(self, task: str, frame: Frame, history: list[dict[str, Any]], *, dry_run: bool = False) -> dict[str, Any]:
+    def _http(self) -> httpx.Client:
+        """Reuse one HTTP connection across steps (TLS/connection setup is otherwise paid every action)."""
+
+        if self._client_obj is None:
+            host = (urlsplit(self.base_url).hostname or "").lower()
+            trust_env = host not in ("localhost", "127.0.0.1", "::1")
+            self._client_obj = httpx.Client(
+                timeout=httpx.Timeout(self.timeout, connect=15.0), trust_env=trust_env,
+            )
+        return self._client_obj
+
+    def close(self) -> None:
+        client, self._client_obj = self._client_obj, None
+        if client is not None:
+            try:
+                client.close()
+            except Exception:
+                pass
+
+    def _headers(self) -> dict[str, str]:
+        return {
+            "Authorization": "Bearer " + self.api_key,
+            "Content-Type": "application/json",
+            "User-Agent": "Superdive/" + __version__,
+        }
+
+    def _body(self, task: str, frame: Frame, history: list[dict[str, Any]], dry_run: bool,
+              stream: bool) -> dict[str, Any]:
         data_url = "data:image/jpeg;base64," + base64.b64encode(frame.jpeg).decode("ascii")
-        body = {
+        return {
             "model": self.model,
             "messages": [
                 {"role": "system", "content": SYSTEM_PROMPT},
@@ -185,22 +228,30 @@ class OpenAICompatiblePlanner:
             ],
             "temperature": self.temperature,
             "max_tokens": self.max_tokens,
-            "stream": False,
+            "stream": bool(stream),
         }
-        host = (urlsplit(self.base_url).hostname or "").lower()
-        trust_env = host not in ("localhost", "127.0.0.1", "::1")
-        headers = {
-            "Authorization": "Bearer " + self.api_key,
-            "Content-Type": "application/json",
-            "User-Agent": "Superdive/0.1.0",
-        }
+
+    @staticmethod
+    def _extract_reply(data: Any) -> str:
         try:
-            with httpx.Client(timeout=httpx.Timeout(self.timeout, connect=15.0), trust_env=trust_env) as client:
-                response = client.post(self.base_url + "/chat/completions", headers=headers, json=body)
+            message = data["choices"][0]["message"]
+        except (KeyError, IndexError, TypeError) as exc:
+            raise PlannerError("模型响应缺少 choices[0].message：%s" % str(data)[:240]) from exc
+        text = extract_text(message.get("content"))
+        if not text:
+            raise PlannerError("模型响应没有文本内容：%s" % str(data)[:240])
+        return text
+
+    def _sync_request(self, body: dict[str, Any], headers: dict[str, str],
+                      started: float) -> tuple[dict[str, Any], dict[str, Any]]:
+        timing: dict[str, Any] = {"mode": "sync"}
+        try:
+            response = self._http().post(self.base_url + "/chat/completions", headers=headers, json=body)
         except httpx.TimeoutException as exc:
             raise PlannerError("模型请求超时（%.0fs）。检查网络或换更快的模型。" % self.timeout) from exc
         except httpx.HTTPError as exc:
             raise PlannerError("请求模型端点失败：%s: %s" % (type(exc).__name__, str(exc)[:200])) from exc
+        timing["request_seconds"] = round(time.monotonic() - started, 3)
         if response.status_code >= 400:
             detail = response.text[:400].replace("\n", " ")
             raise PlannerError("模型端点返回 HTTP %d：%s" % (response.status_code, detail))
@@ -209,10 +260,163 @@ class OpenAICompatiblePlanner:
         except ValueError as exc:
             raise PlannerError("模型端点返回的不是 JSON（HTTP %d）" % response.status_code) from exc
         self.last_usage = data.get("usage") if isinstance(data, dict) else None
-        try:
-            message = data["choices"][0]["message"]
-        except (KeyError, IndexError, TypeError) as exc:
-            raise PlannerError("模型响应缺少 choices[0].message：%s" % str(data)[:240]) from exc
-        text = extract_text(message.get("content"))
+        timing["complete_seconds"] = round(time.monotonic() - started, 3)
+        text = self._extract_reply(data)
         self.last_text = text
-        return parse_plan(text)
+        return parse_plan(text), timing
+
+    def _stream_request(self, body: dict[str, Any], headers: dict[str, str],
+                        started: float) -> tuple[dict[str, Any] | None, str, dict[str, Any], bool]:
+        """Read an SSE stream, returning the action as soon as a complete JSON object exists.
+
+        Returns (plan_or_None, text, timing, used_sse). Non-SSE JSON replies are used as-is with
+        used_sse=False so the next step can skip the failed streaming attempt.
+        """
+
+        timing: dict[str, Any] = {"mode": "stream"}
+        stream_body = dict(body)
+        stream_body["stream"] = True
+        parts: list[str] = []
+        plain: list[str] = []
+        result: dict[str, Any] | None = None
+        saw_sse = False
+        try:
+            with self._http().stream("POST", self.base_url + "/chat/completions",
+                                     headers=headers, json=stream_body) as response:
+                timing["ttfb_seconds"] = round(time.monotonic() - started, 3)
+                if response.status_code >= 400:
+                    response.read()
+                    detail = response.text[:400].replace("\n", " ")
+                    if response.status_code in (400, 404, 415, 422, 501) and "stream" in detail.lower():
+                        raise _StreamFallback("HTTP %d: %s" % (response.status_code, detail))
+                    raise PlannerError("模型端点返回 HTTP %d：%s" % (response.status_code, detail))
+                content_type = response.headers.get("content-type", "").lower()
+                if "text/event-stream" not in content_type:
+                    raw = response.read().decode(response.encoding or "utf-8", errors="replace")
+                    try:
+                        data = json.loads(raw)
+                    except ValueError as exc:
+                        raise _StreamFallback("response was not SSE") from exc
+                    if isinstance(data, dict) and data.get("error"):
+                        raise PlannerError("模型端点返回错误：%s" % str(data.get("error"))[:300])
+                    try:
+                        text = self._extract_reply(data)
+                    except PlannerError as exc:
+                        raise _StreamFallback(str(exc)[:180]) from exc
+                    self.last_usage = data.get("usage") if isinstance(data, dict) else None
+                    self.last_text = text
+                    timing["fallback_json"] = True
+                    timing["mode"] = "json-fallback"
+                    timing["complete_seconds"] = round(time.monotonic() - started, 3)
+                    return None, text, timing, False
+                for line in response.iter_lines():
+                    line = line.rstrip("\r")
+                    if not line or line.startswith(":"):
+                        continue
+                    if not line.startswith("data:"):
+                        if not line.startswith(("event:", "id:", "retry:")):
+                            plain.append(line)
+                        continue
+                    saw_sse = True
+                    payload = line[5:].strip()
+                    if payload == "[DONE]":
+                        break
+                    try:
+                        obj = json.loads(payload)
+                    except ValueError:
+                        continue
+                    if isinstance(obj, dict) and obj.get("error"):
+                        raise PlannerError("模型端点返回错误：%s" % str(obj.get("error"))[:300])
+                    if isinstance(obj, dict) and obj.get("usage"):
+                        self.last_usage = obj["usage"]
+                    if not isinstance(obj, dict):
+                        continue
+                    choices = obj.get("choices") or []
+                    if not choices:
+                        continue
+                    choice = choices[0] or {}
+                    delta = choice.get("delta") or {}
+                    piece = delta.get("content")
+                    if piece is None:
+                        piece = (choice.get("message") or {}).get("content")
+                    piece_text = extract_text(piece)
+                    if piece_text:
+                        if timing.get("first_token_seconds") is None:
+                            timing["first_token_seconds"] = round(time.monotonic() - started, 3)
+                        parts.append(piece_text)
+                        if result is None:
+                            probe = "".join(parts)
+                            if "{" in probe and "}" in probe:
+                                try:
+                                    candidate = parse_plan(probe)
+                                except PlannerFormatError:
+                                    candidate = None
+                                if isinstance(candidate, dict) and "action" in candidate:
+                                    result = candidate
+                                    break
+        except _StreamFallback:
+            raise
+        except httpx.TimeoutException as exc:
+            raise PlannerError("模型流式请求超时（%.0fs）。检查网络或换更快的模型。" % self.timeout) from exc
+        except httpx.HTTPError as exc:
+            raise PlannerError("请求模型端点失败：%s: %s" % (type(exc).__name__, str(exc)[:200])) from exc
+        text = "".join(parts)
+        if not text:
+            raw_plain = "\n".join(plain).strip()
+            if raw_plain:
+                try:
+                    data = json.loads(raw_plain)
+                except ValueError:
+                    data = None
+                if isinstance(data, dict):
+                    if data.get("error"):
+                        raise PlannerError("模型端点返回错误：%s" % str(data.get("error"))[:300])
+                    try:
+                        text = self._extract_reply(data)
+                    except PlannerError:
+                        text = ""
+                    if text:
+                        self.last_usage = data.get("usage") or self.last_usage
+                        timing["fallback_json"] = True
+                        timing["mode"] = "json-fallback"
+                        saw_sse = False
+        if not text:
+            if saw_sse:
+                raise PlannerError("流式响应没有返回任何文本")
+            raise _StreamFallback("streaming response had no SSE data")
+        if "first_token_seconds" not in timing:
+            timing["first_token_seconds"] = round(time.monotonic() - started, 3)
+        timing["complete_seconds"] = round(time.monotonic() - started, 3)
+        self.last_text = text
+        return result, text, timing, bool(saw_sse)
+
+    def plan(self, task: str, frame: Frame, history: list[dict[str, Any]], *, dry_run: bool = False) -> dict[str, Any]:
+        started = time.monotonic()
+        self.last_text = None
+        self.last_usage = None
+        self.last_timing = {}
+        body = self._body(task, frame, history, dry_run, stream=False)
+        headers = self._headers()
+        fallback_reason: str | None = None
+        if self.stream and not self._stream_fallback:
+            try:
+                plan_obj, text, timing, streamed = self._stream_request(body, headers, started)
+            except _StreamFallback as exc:
+                self._stream_fallback = True
+                fallback_reason = str(exc)[:200]
+            else:
+                self.last_stream = bool(streamed)
+                if not streamed:
+                    self._stream_fallback = True
+                if plan_obj is None:
+                    plan_obj = parse_plan(text)
+                timing["total_seconds"] = round(time.monotonic() - started, 3)
+                self.last_timing = timing
+                return plan_obj
+        plan_obj, timing = self._sync_request(body, headers, started)
+        self.last_stream = False
+        timing["total_seconds"] = round(time.monotonic() - started, 3)
+        if fallback_reason:
+            timing["fallback_reason"] = fallback_reason
+        self.last_timing = timing
+        return plan_obj

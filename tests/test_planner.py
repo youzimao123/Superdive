@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import threading
+import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -72,7 +73,8 @@ class HttpPlannerTests(unittest.TestCase):
     def test_openai_compatible_request_and_parse(self):
         port = self.server.server_address[1]
         planner = OpenAICompatiblePlanner(
-            base_url="http://127.0.0.1:%d/v1" % port, model="mock-vision", api_key="test-key", timeout=5.0
+            base_url="http://127.0.0.1:%d/v1" % port, model="mock-vision", api_key="test-key", timeout=5.0,
+            stream=False,
         )
         result = planner.plan("do the thing", make_frame(), [], dry_run=True)
         self.assertEqual(result["action"], "done")
@@ -87,6 +89,73 @@ class HttpPlannerTests(unittest.TestCase):
         self.assertTrue(user_content[1]["image_url"]["url"].startswith("data:image/jpeg;base64,"))
         self.assertIn("DRY RUN", user_content[0]["text"])
         self.assertIn("POINTER IN SCREENSHOT: 250,300", user_content[0]["text"])
+        self.assertFalse(body["stream"])
+
+
+class StreamingPlannerTests(unittest.TestCase):
+    def setUp(self):
+        received = {}
+        self.received = received
+        content = '```json\n{"thought":"stream ok","action":"done","summary":"流式完成"}\n```'
+        pieces = [content[i:i + 14] for i in range(0, len(content), 14)]
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                return
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length).decode("utf-8"))
+                received["body"] = body
+                self.close_connection = True
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                self.send_header("Cache-Control", "no-cache")
+                self.end_headers()
+                try:
+                    for piece in pieces:
+                        chunk = {"choices": [{"index": 0, "delta": {"content": piece}}]}
+                        self.wfile.write(("data: " + json.dumps(chunk, ensure_ascii=False) + "\n\n").encode("utf-8"))
+                        self.wfile.flush()
+                        time.sleep(0.02)
+                    self.wfile.write(("data: " + json.dumps(
+                        {"choices": [], "usage": {"prompt_tokens": 100, "completion_tokens": 9, "total_tokens": 109}},
+                        ensure_ascii=False) + "\n\n").encode("utf-8"))
+                    self.wfile.write(b"data: [DONE]\n\n")
+                    self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    # The client stops as soon as the JSON action is complete; that is the point.
+                    pass
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=2)
+
+    def test_sse_stream_returns_action_and_timing(self):
+        port = self.server.server_address[1]
+        planner = OpenAICompatiblePlanner(
+            base_url="http://127.0.0.1:%d/v1" % port, model="mock-vision", api_key="test-key",
+            timeout=5.0, stream=True,
+        )
+        try:
+            result = planner.plan("do the thing", make_frame(), [], dry_run=False)
+        finally:
+            planner.close()
+        self.assertEqual(result["action"], "done")
+        self.assertEqual(result["summary"], "流式完成")
+        self.assertTrue(planner.last_stream)
+        self.assertEqual(self.received["body"]["stream"], True)
+        timing = planner.last_timing
+        self.assertEqual(timing["mode"], "stream")
+        self.assertIn("first_token_seconds", timing)
+        self.assertIn("complete_seconds", timing)
+        self.assertIn("total_seconds", timing)
+        self.assertGreaterEqual(timing["complete_seconds"], timing["first_token_seconds"])
 
 
 if __name__ == "__main__":

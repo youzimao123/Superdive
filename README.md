@@ -3,17 +3,17 @@
 > 一个 Windows 优先的开源「准实时桌面 computer-use 智能体」实验项目。
 > 目标：做出接近 OpenAI Skydive 体验的开源替代——持续看屏、随时接收指令、边看边操作。
 >
-> **当前状态：v0.2.0「M1 外壳」。** 已经按 OpenAI Skydive 的可见交互拆出第一层：Skydive 式顶部圆角输入条、独立观察框与 Agent 光标、一次性控制授权后默认直接执行、全局唤起快捷键和系统托盘。**麦克风/语音、实时流式低延迟循环、屏幕画圈/标注还没做**（见 [路线图](docs/ROADMAP.md)）。
+> **当前状态：v0.2.1「M1 外壳 + M2 延迟切片」。** M1 已交付 Skydive 式顶部圆角输入条、观察框与 Agent 光标、一次性授权后默认直接执行、快捷键和托盘；M2 已接入 SSE 流式请求、增量解析、持久 HTTP 连接和每步计时，并用真实模型测了 1280/1920 截图与流式/非流式耗时。**实测瓶颈是服务商约 5 秒的首 token 等待**，换分辨率/流式只省零点几秒；语音、屏幕画圈/标注还没做（见 [路线图](docs/ROADMAP.md)）。
 
 ## 现在能做什么
 
 - **持续采样**：后台线程按 `--fps`（默认 2 帧/秒）截取主屏，只保留最新一帧，模型思考时画面也在持续更新。
-- **规划**：把任务、最新截图（JPEG）、鼠标位置和最近动作历史发给任意 **OpenAI 兼容的视觉模型**（Chat Completions + `image_url`）。
+- **规划**：把任务、最新截图（JPEG）、鼠标位置和最近动作历史发给任意 **OpenAI 兼容的视觉模型**（Chat Completions + `image_url`）。默认 `stream:true`：SSE 流式读取、动作 JSON 一完整就先返回、不等 `[DONE]`；端点不支持流式时本次自动回退非流式，后续记住该端点。HTTP 连接跨步骤复用（减少重复 TLS/连接建立）。可用 `SUPERDIVE_STREAM=0` 关闭流式做 A/B。默认历史 4 条、`max_tokens=260`，prompt 要求更短 thought / 摘要与更短 wait。
 - **动作**：模型每次返回一个 JSON 动作，支持 `click`、`double_click`、`move`、`type`、`key`、`launch`、`scroll`、`drag`、`wait`、`done`。`launch` 按开始菜单 `.lnk` 名称直接启动已安装软件（比如 `{"action":"launch","app":"WPS Office"}`），不再让模型去猜任务栏小图标。
 - **坐标换算**：模型在缩略截图坐标里写坐标，执行时按比例换算到真实主屏（已处理 DPI 缩放）。
 - **安全默认**：CLI 不加 `--live` 时只做**一步预览**，不会动鼠标键盘；`--live` 会先要你输入 `yes` 确认。GUI 则是一次性授权后默认直接执行，`只预览，不操作` 保留为可选模式。
 - **急停**：live 时连按两次 **Esc** 立即停；也有 `--max-steps`、`--max-seconds` 上限。
-- **日志**：每一步的动作、结果、截图尺寸写进 `runs/<时间>/steps.jsonl`；截图默认不存盘，`--keep-frames` 才保存 JPEG。
+- **日志与计时**：每一步的动作、结果、截图尺寸、`model_seconds` / `step_seconds` / 流式 timing 写进 `runs/<时间>-毫秒/steps.jsonl`；主窗口运行记录每步末尾显示 `[5.2s]`。截图默认不存盘，`--keep-frames` 才保存 JPEG。
 - **离线可测**：自带 `mock` 规划器和本地 mock HTTP 服务，不填 API Key 也能验证整条链路。
 - **桌面窗口界面**：`Superdive.exe` 是窗口程序（不是黑框）。左边品牌主视觉，右边有模型状态、任务输入框、「只预览，不操作」开关、大号启动按钮和运行记录。
 - **Skydive 式顶部小框**：屏幕顶部居中、圆角的深色胶囊输入条。输入任务按回车或点「开始」；左侧 `gpt-6.1-terra · 执行 ▾` 可点按在「执行 / 预览」间切换；「展开」打开主窗口，「⋯」菜单可隐藏、重置授权或退出。运行中显示脉冲绿点、当前步数和「停止 Esc×2」。预览结束时明确显示「仅预览·未执行」和蓝色「执行任务」按钮。
@@ -149,6 +149,7 @@ SUPERDIVE_API_KEY=你的APIKey
 - `tools/mock_model_server.py` — 本地 mock 视觉模型（HTTP）
 - `tools/input_selftest.py` — 真实鼠标/键盘输入自测
 - `tools/gui_smoketest.py` — GUI 冒烟测试（圆角小框、观察框截图证据、预览、live mock、托盘/快捷键、模型设置）
+- `tools/latency_probe.py` — 真实模型延迟探针：截图宽度 × 流式/非流式，只做 DRY-RUN 预览并保存 JSON 结果
 - `tests/` — 单元测试
 
 ## 已验证 / 未验证
@@ -160,17 +161,19 @@ SUPERDIVE_API_KEY=你的APIKey
 - 离线 mock live：`wait → done` 两步循环，日志与退出码正常。
 - HTTP 路径：本地 mock 模型收到两次带 `image_url` 的请求，模型回复被解析并执行到 `done`。
 - 真实输入自测：SendInput 点击自测窗口按钮成功；Unicode 输入 `hello Superdive 你好` 成功；`Ctrl+A` 全选后替换为 `hotkey works 快捷键正常` 成功。
-- 22 个单元测试全部通过（含单实例互斥/第二实例唤醒第一实例）。
+- 23 个单元测试全部通过（含 SSE 流式 planner 测试、单实例互斥/第二实例唤醒第一实例）。
 - 真实模型单步预览：当前配置的 `gpt-6.1-terra` 对「打开WPS」返回 `{"action":"launch","app":"WPS Office"}`；本机开始菜单解析出 `WPS Office.lnk`。
+- M2 真实延迟探针（2026-12-24，`tools/latency_probe.py`，任务「打开浏览器并搜索 deep seek」，DRY-RUN，每次仅 1 次采样）：1920 宽流式 5.36s vs 非流式 5.72s；1280 宽流式 6.53s vs 非流式 5.17s；流式 `ttfb_seconds` 约 5.16s，首 token 几乎等于整段完成。另测 `gpt-5.6-terra` 流式 5.03s、`gpt-6.1-sol` 5.51s。结论：**该端点主要是约 5 秒的首 token 等待，降分辨率或换同端点模型都没显著变快**；保留 1920 宽以维持图标识别准确度，流式仅作兼容与小幅收益。
+- 最新单实例真实运行 `gui-20261224-121046-411`：7 步，步间 6–8 秒，总约 42 秒；步耗时已写入 JSON 与主窗口 `[Xs]` 显示。
 - M1 GUI 冒烟（2026-12-24）：`tools/gui_smoketest.py` 通过——圆角顶部小框 idle/running/result 截图、观察框 + Agent 光标截图证据、覆盖层鼠标穿透（`WindowFromPoint` 命中下方窗口）、`WDA_EXCLUDEFROMCAPTURE` 成功排除覆盖层、一次性授权对话框自动接受、离线 mock 预览 → 点「执行任务」live（wait → done）、默认执行模式 live 后保持、顶部小框直接提交预览、模型设置弹窗、托盘创建成功、隐藏小框后 `WM_HOTKEY` 消息循环把它唤回。
 - 全局快捷键本机实际注册为 `Ctrl+Alt+Space`（`Ctrl+Shift+Space` 已被占用，走了回退档位）；托盘图标可用。
 - 单实例：重复启动第二次时不能拿到互斥量，会给已有实例发 `Local\SuperdiveSummon` 事件并退出；对应单元测试通过。
 
 **未验证 / 还没做：**
 
-- 真实模型的完整多步桌面任务成功率、延迟与成本（目前只验证了单步预览）。
+- 真实模型的完整多步桌面任务成功率与成本（已跑过一次 7 步搜索任务，但还没有固定任务集评测）。
 - 麦克风/语音输入、播报、边说边做、全双工打断（M1 明确没做）。
-- 流式低延迟循环（现在仍是 2 fps 截图 + 阻塞式非流式请求，M2 目标）。
+- 把每步约 5 秒的模型首 token 等待压下去：同一端点/模型无显著改进；需要更低延迟的端点/模型、动作批处理/投机执行，或真正的实时视频会话（端点的 `/models` 里目前没看到 realtime/video 型号）。
 - 屏幕画圈、文字气泡、简图/标注（M4 目标）。
 - 真正不影响用户系统指针的“独立光标”（目前 Agent 箭头是视觉层，点击仍移动系统指针）。
 - 多显示器、负坐标、不同 DPI 组合、管理员窗口。
@@ -183,6 +186,7 @@ cd D:\Superdive
 .\.venv\Scripts\python.exe -m unittest discover -s tests -v
 .\.venv\Scripts\python.exe tools\input_selftest.py
 .\.venv\Scripts\python.exe tools\gui_smoketest.py
+.\.venv\Scripts\python.exe tools\latency_probe.py
 ```
 
 License：待项目作者决定。
