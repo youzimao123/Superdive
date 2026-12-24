@@ -15,7 +15,7 @@ from tkinter import messagebox
 from typing import Any
 from urllib.parse import urlsplit
 
-from PIL import Image, ImageDraw, ImageFilter, ImageOps, ImageTk
+from PIL import Image, ImageDraw, ImageTk
 
 from . import __version__
 from .actions import ActionError, WindowsExecutor, scale_point
@@ -60,38 +60,6 @@ MAX_STEPS = 60
 MAX_SECONDS = 900.0
 SAMPLE_WIDTH = 1920
 SAMPLE_JPEG_QUALITY = 78
-
-
-def _make_hero(width: int = 430, height: int = 840) -> Image.Image:
-    """A generated deep-ocean dive-style gradient artwork, no external assets needed."""
-
-    gradient = Image.linear_gradient("L").resize((width, height))
-    image = ImageOps.colorize(gradient, black="#07132F", white="#0E7490").convert("RGBA")
-    overlay = Image.new("RGBA", (width, height), (0, 0, 0, 0))
-    draw = ImageDraw.Draw(overlay)
-    # Soft glow behind the rings.
-    glow = Image.new("RGBA", (width, height), (0, 0, 0, 0))
-    gd = ImageDraw.Draw(glow)
-    gd.ellipse((120, 150, 430, 460), fill=(56, 189, 248, 70))
-    glow = glow.filter(ImageFilter.GaussianBlur(70))
-    overlay = Image.alpha_composite(overlay, glow)
-    draw = ImageDraw.Draw(overlay)
-    cx, cy = 300, 310
-    for i, radius in enumerate((360, 295, 230, 165, 105)):
-        alpha = max(22, 90 - i * 13)
-        draw.ellipse((cx - radius, cy - radius, cx + radius, cy + radius), outline=(186, 230, 253, alpha), width=2)
-    # A few stars / bubbles.
-    for x, y, r, a in [(60, 110, 2, 120), (95, 235, 1, 90), (150, 80, 1, 80), (365, 120, 2, 110),
-                        (390, 470, 2, 90), (70, 540, 1, 80), (180, 470, 1, 60), (245, 590, 2, 70)]:
-        draw.ellipse((x - r, y - r, x + r, y + r), fill=(224, 242, 254, a))
-    # Sweeping wave lines at the bottom.
-    for k, base_y in enumerate((690, 726, 765, 804)):
-        pts = []
-        for x in range(0, width + 1, 8):
-            yy = base_y + int(18 * __import__("math").sin((x / 70.0) + k * 1.3))
-            pts.append((x, yy))
-        draw.line(pts, fill=(186, 230, 253, 30 + k * 8), width=2)
-    return Image.alpha_composite(image, overlay).convert("RGB")
 
 
 def _make_icon(size: int = 64) -> Image.Image:
@@ -225,10 +193,14 @@ class SuperdiveApp:
         return "mock"
 
     def _configure_root(self) -> None:
-        width, height = 1180, 840
         screen_w, screen_h = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
+        width = min(1000, max(760, screen_w - 80))
+        height = min(910, max(620, screen_h - 100))
         x = max(0, (screen_w - width) // 2)
-        y = max(0, (screen_h - height) // 2 - 20)
+        # The floating command bar owns the top strip; keep the main window below it.
+        y = max(92, (screen_h - height) // 2)
+        y = min(y, max(0, screen_h - height - 8))
+        self._window_size = (width, height)
         self.root.title("Superdive")
         self.root.geometry("%dx%d+%d+%d" % (width, height, x, y))
         self.root.resizable(False, False)
@@ -240,64 +212,56 @@ class SuperdiveApp:
             pass
 
     def _build_ui(self) -> None:
-        self.root.grid_columnconfigure(0, weight=0)
-        self.root.grid_columnconfigure(1, weight=1)
+        self.root.grid_columnconfigure(0, weight=1)
         self.root.grid_rowconfigure(0, weight=1)
 
-        # Left hero artwork.
-        hero = tk.Canvas(self.root, width=430, height=840, bd=0, highlightthickness=0, bg="#07132F")
-        hero.grid(row=0, column=0, sticky="nsew")
-        self._hero_photo = ImageTk.PhotoImage(_make_hero(430, 840))
-        hero.create_image(0, 0, anchor="nw", image=self._hero_photo)
-        hero.create_text(36, 42, text="●  SUPERDIVE  /  M1 SHELL", anchor="nw", fill="#BAE6FD", font=self._f(12, "bold"))
-        hero.create_text(36, 558, text="看见屏幕，", anchor="nw", fill="#FFFFFF", font=self._f(38, "bold"))
-        hero.create_text(36, 624, text="替你动手。", anchor="nw", fill="#FFFFFF", font=self._f(38, "bold"))
-        hero.create_text(36, 752, text="Windows · 2 fps 看屏 · 授权一次，直接动手", anchor="nw",
-                         fill="#E0F2FE", font=self._f(12))
-        hero.create_text(36, 806, text="SUPERDIVE  /  DESKTOP AGENT", anchor="sw", fill="#7DD3FC",
-                         font=self._f(10, "bold"))
+        content = tk.Frame(self.root, bg=BG)
+        content.grid(row=0, column=0, sticky="nsew", padx=(46, 46), pady=(26, 16))
+        brand_row = tk.Frame(content, bg=BG)
+        brand_row.pack(fill="x")
+        tk.Label(brand_row, text="●  SUPERDIVE", bg=BG, fg=PRIMARY, font=self._f(13, "bold"),
+                 anchor="w").pack(side="left")
+        tk.Label(brand_row, text="DESKTOP AGENT", bg=BG, fg="#64748B", font=self._f(11, "bold"),
+                 anchor="w").pack(side="left", padx=(10, 0))
 
-        right = tk.Frame(self.root, bg=BG)
-        right.grid(row=0, column=1, sticky="nsew", padx=(38, 40), pady=(26, 16))
-
-        tk.Label(right, text="今天想让它替你做什么？", bg=BG, fg=TEXT, font=self._f(26, "bold"),
-                 anchor="w").pack(fill="x")
-        tk.Label(right, text="告诉 Superdive 你的任务。一次性授权后会直接动手；想先看建议，可勾选「只预览，不操作」。",
-                 bg=BG, fg=MUTED, font=self._f(13), anchor="w").pack(fill="x", pady=(4, 0))
+        tk.Label(content, text="今天想让它替你做什么？", bg=BG, fg=TEXT, font=self._f(30, "bold"),
+                 anchor="w").pack(fill="x", pady=(8, 0))
+        tk.Label(content, text="告诉 Superdive 你的任务。授权后会直接动手；想先看建议，可勾选「只预览，不操作」。",
+                 bg=BG, fg=MUTED, font=self._f(15), anchor="w").pack(fill="x", pady=(5, 0))
 
         # Model status card.
-        model_card = tk.Frame(right, bg=CARD, highlightbackground=LINE, highlightthickness=1)
-        model_card.pack(fill="x", pady=(16, 14))
+        model_card = tk.Frame(content, bg=CARD, highlightbackground=LINE, highlightthickness=1)
+        model_card.pack(fill="x", pady=(18, 14))
         inner = tk.Frame(model_card, bg=CARD)
-        inner.pack(fill="x", padx=18, pady=12)
-        self.model_dot = tk.Canvas(inner, width=14, height=14, bg=CARD, highlightthickness=0)
-        self.model_dot.pack(side="left", padx=(0, 10))
+        inner.pack(fill="x", padx=22, pady=16)
+        self.model_dot = tk.Canvas(inner, width=18, height=18, bg=CARD, highlightthickness=0)
+        self.model_dot.pack(side="left", padx=(0, 12))
         labels = tk.Frame(inner, bg=CARD)
         labels.pack(side="left", fill="x", expand=True)
-        tk.Label(labels, textvariable=self.model_title, bg=CARD, fg=TEXT, font=self._f(15, "bold"),
+        tk.Label(labels, textvariable=self.model_title, bg=CARD, fg=TEXT, font=self._f(19, "bold"),
                  anchor="w").pack(fill="x")
-        tk.Label(labels, textvariable=self.model_sub, bg=CARD, fg=MUTED, font=self._f(11),
-                 anchor="w").pack(fill="x", pady=(2, 0))
+        tk.Label(labels, textvariable=self.model_sub, bg=CARD, fg=MUTED, font=self._f(14),
+                 anchor="w", justify="left", wraplength=700).pack(fill="x", pady=(3, 0))
         self.settings_button = tk.Button(inner, text="模型设置", command=self.open_settings, bg="#EEF2FF",
                                          fg=PRIMARY_DARK, activebackground="#E0E7FF", activeforeground=PRIMARY_DARK,
-                                         relief="flat", bd=0, padx=14, pady=6, cursor="hand2",
-                                         font=self._f(12, "bold"))
+                                         relief="flat", bd=0, padx=18, pady=9, cursor="hand2",
+                                         font=self._f(15, "bold"))
         self.settings_button.pack(side="right")
 
         # Task input card.
-        task_head = tk.Frame(right, bg=BG)
-        task_head.pack(fill="x")
-        tk.Label(task_head, text="任务", bg=BG, fg=TEXT, font=self._f(15, "bold"), anchor="w").pack(side="left")
+        task_head = tk.Frame(content, bg=BG)
+        task_head.pack(fill="x", pady=(2, 0))
+        tk.Label(task_head, text="任务", bg=BG, fg=TEXT, font=self._f(17, "bold"), anchor="w").pack(side="left")
         self.voice_btn = tk.Button(
             task_head, text="语音输入", command=self.toggle_voice_input, bg=BG, fg=PRIMARY,
             activebackground=BG, activeforeground=PRIMARY_DARK, relief="flat", bd=0, highlightthickness=0,
-            cursor="hand2", font=self._f(11, "bold"),
+            cursor="hand2", font=self._f(15, "bold"), padx=4, pady=2,
         )
-        task_card = tk.Frame(right, bg=CARD, highlightbackground=LINE, highlightthickness=1)
-        task_card.pack(fill="x", pady=(6, 0))
-        self.task_text = tk.Text(task_card, height=4, wrap="word", bg=CARD, fg=TEXT, relief="flat", bd=0,
-                                 highlightthickness=0, font=self._f(15), insertbackground=PRIMARY, padx=14, pady=10,
-                                 spacing1=4, spacing3=4)
+        task_card = tk.Frame(content, bg=CARD, highlightbackground=LINE, highlightthickness=1)
+        task_card.pack(fill="x", pady=(8, 0))
+        self.task_text = tk.Text(task_card, height=3, wrap="word", bg=CARD, fg=TEXT, relief="flat", bd=0,
+                                 highlightthickness=0, font=self._f(20), insertbackground=PRIMARY, padx=18, pady=12,
+                                 spacing1=3, spacing3=3)
         self.task_text.pack(fill="x", padx=2, pady=2)
         self._placeholder_on = True
         self._put_placeholder()
@@ -305,18 +269,18 @@ class SuperdiveApp:
         self.task_text.bind("<Key>", self._task_key)
 
         # Preview / live toggle card.
-        mode_card = tk.Frame(right, bg=CARD, highlightbackground=LINE, highlightthickness=1)
-        mode_card.pack(fill="x", pady=(12, 0))
+        mode_card = tk.Frame(content, bg=CARD, highlightbackground=LINE, highlightthickness=1)
+        mode_card.pack(fill="x", pady=(14, 0))
         self.mode_check = tk.Checkbutton(mode_card, text="只预览，不操作", variable=self.preview_only,
                                          command=self._on_mode_toggle, bg=CARD, fg=TEXT, activebackground=CARD,
                                          activeforeground=TEXT, selectcolor=CARD, highlightthickness=0, bd=0,
-                                         font=self._f(15, "bold"), anchor="w", cursor="hand2")
-        self.mode_check.pack(anchor="w", padx=14, pady=(10, 0))
-        self.mode_desc = tk.Label(mode_card, bg=CARD, fg=MUTED, font=self._f(11), justify="left", anchor="w",
-                                  wraplength=620)
-        self.mode_desc.pack(fill="x", padx=16, pady=(2, 10))
+                                         font=self._f(18, "bold"), anchor="w", cursor="hand2")
+        self.mode_check.pack(anchor="w", padx=18, pady=(12, 0))
+        self.mode_desc = tk.Label(mode_card, bg=CARD, fg=MUTED, font=self._f(14), justify="left", anchor="w",
+                                  wraplength=840)
+        self.mode_desc.pack(fill="x", padx=20, pady=(4, 10))
         voice_row = tk.Frame(mode_card, bg=CARD)
-        voice_row.pack(fill="x", padx=14, pady=(0, 8))
+        voice_row.pack(fill="x", padx=18, pady=(0, 12))
         for text, variable in (
             ("语音输入", self.voice_input_enabled),
             ("语音播报结果", self.voice_output_enabled),
@@ -324,46 +288,46 @@ class SuperdiveApp:
             tk.Checkbutton(
                 voice_row, text=text, variable=variable, command=self._on_voice_toggle, bg=CARD, fg=TEXT,
                 activebackground=CARD, activeforeground=TEXT, selectcolor=CARD, highlightthickness=0, bd=0,
-                font=self._f(12, "bold"), anchor="w", cursor="hand2",
-            ).pack(side="left", padx=(0, 14))
+                font=self._f(15, "bold"), anchor="w", cursor="hand2",
+            ).pack(side="left", padx=(0, 18))
         tk.Label(voice_row, text="默认关闭；语音只在你点击时录，转成文字确认后再开始", bg=CARD, fg=MUTED,
-                 font=self._f(10), anchor="w").pack(side="left")
+                 font=self._f(14), anchor="w").pack(side="left")
 
         # Primary action button.
-        self.run_button = tk.Button(right, textvariable=self.run_button_text, command=self.on_run, bg=PRIMARY,
+        self.run_button = tk.Button(content, textvariable=self.run_button_text, command=self.on_run, bg=PRIMARY,
                                     fg="#FFFFFF", activebackground=PRIMARY_DARK, activeforeground="#FFFFFF",
                                     disabledforeground="#DBEAFE", relief="flat", bd=0, highlightthickness=0,
-                                    font=self._f(18, "bold"), cursor="hand2", pady=11)
-        self.run_button.pack(fill="x", pady=(14, 14))
+                                    font=self._f(22, "bold"), cursor="hand2", pady=13)
+        self.run_button.pack(fill="x", pady=(16, 16))
         self.run_button.bind("<Enter>", self._button_hover_on)
         self.run_button.bind("<Leave>", self._button_hover_off)
 
         # Log header.
-        log_head = tk.Frame(right, bg=BG)
+        log_head = tk.Frame(content, bg=BG)
         log_head.pack(fill="x")
-        tk.Label(log_head, text="运行记录", bg=BG, fg=TEXT, font=self._f(13, "bold")).pack(side="left")
+        tk.Label(log_head, text="运行记录", bg=BG, fg=TEXT, font=self._f(17, "bold")).pack(side="left")
         tk.Button(log_head, text="打开日志文件夹", command=self._open_logs, bg=BG, fg=PRIMARY, activebackground=BG,
                   activeforeground=PRIMARY_DARK, relief="flat", bd=0, highlightthickness=0, cursor="hand2",
-                  font=self._f(11)).pack(side="right")
+                  font=self._f(14)).pack(side="right")
         tk.Button(log_head, text="收起主窗口", command=self.hide_main_window, bg=BG, fg=PRIMARY, activebackground=BG,
                   activeforeground=PRIMARY_DARK, relief="flat", bd=0, highlightthickness=0, cursor="hand2",
-                  font=self._f(11)).pack(side="right", padx=(0, 12))
-        log_card = tk.Frame(right, bg=CARD, highlightbackground=LINE, highlightthickness=1)
-        log_card.pack(fill="both", expand=True, pady=(6, 0))
-        self.log_text = tk.Text(log_card, height=6, wrap="word", bg=CARD, fg="#475569", relief="flat", bd=0,
-                                highlightthickness=0, font=self._f(12), padx=14, pady=10, spacing1=2, spacing3=2)
+                  font=self._f(14)).pack(side="right", padx=(0, 16))
+        log_card = tk.Frame(content, bg=CARD, highlightbackground=LINE, highlightthickness=1)
+        log_card.pack(fill="both", expand=True, pady=(8, 0))
+        self.log_text = tk.Text(log_card, height=5, wrap="word", bg=CARD, fg="#334155", relief="flat", bd=0,
+                                highlightthickness=0, font=self._f(15), padx=18, pady=12, spacing1=3, spacing3=3)
         self.log_text.pack(fill="both", expand=True)
         self.log_text.configure(state="disabled")
         self._append_output("就绪。输入任务后按回车或点「开始执行」。\n")
 
-        tk.Label(right, textvariable=self.footer_text, bg=BG, fg="#94A3B8", font=self._f(10), anchor="w").pack(
-            fill="x", pady=(8, 0))
+        tk.Label(content, textvariable=self.footer_text, bg=BG, fg=MUTED, font=self._f(13), anchor="w").pack(
+            fill="x", pady=(10, 0))
 
     # ------------------------------------------------------------- task text
     def _put_placeholder(self) -> None:
         self.task_text.delete("1.0", "end")
         self.task_text.insert("1.0", PLACEHOLDER, ("placeholder",))
-        self.task_text.tag_configure("placeholder", foreground="#94A3B8")
+        self.task_text.tag_configure("placeholder", foreground="#64748B")
         self._placeholder_on = True
 
     def _task_key(self, event=None):
@@ -734,9 +698,14 @@ class SuperdiveApp:
         dlg.configure(bg=BG)
         dlg.resizable(False, False)
         dlg.transient(self.root)
-        w, h = 630, 590
-        x = self.root.winfo_rootx() + (1180 - w) // 2
-        y = self.root.winfo_rooty() + (840 - h) // 2
+        w, h = 680, 720
+        root_w, root_h = self.root.winfo_width(), self.root.winfo_height()
+        if root_w <= 1 or root_h <= 1:
+            root_w, root_h = self._window_size
+        x = self.root.winfo_rootx() + (root_w - w) // 2
+        y = self.root.winfo_rooty() + (root_h - h) // 2
+        x = min(max(0, x), max(0, self.root.winfo_screenwidth() - w))
+        y = min(max(0, y), max(0, self.root.winfo_screenheight() - h))
         dlg.geometry("%dx%d+%d+%d" % (w, h, x, y))
         dlg.grab_set()
 
@@ -752,10 +721,10 @@ class SuperdiveApp:
         rt_key = tk.StringVar(value=realtime.api_key)
 
         body = tk.Frame(dlg, bg=BG)
-        body.pack(fill="both", expand=True, padx=30, pady=24)
-        tk.Label(body, text="模型设置", bg=BG, fg=TEXT, font=self._f(22, "bold"), anchor="w").pack(fill="x")
+        body.pack(fill="both", expand=True, padx=32, pady=26)
+        tk.Label(body, text="模型设置", bg=BG, fg=TEXT, font=self._f(26, "bold"), anchor="w").pack(fill="x")
         tk.Label(body, text="离线演示不需要 Key；Chat 用 OpenAI 兼容视觉接口；实时用千问 Omni Realtime（文字 + 屏幕帧 + 工具调用；麦克风语音是默认关闭的可选功能）。",
-                 bg=BG, fg=MUTED, font=self._f(12), anchor="w", justify="left", wraplength=565).pack(fill="x", pady=(4, 12))
+                 bg=BG, fg=MUTED, font=self._f(14), anchor="w", justify="left", wraplength=615).pack(fill="x", pady=(5, 14))
 
         for text, value in (
             ("离线演示（mock）", "mock"),
@@ -763,15 +732,15 @@ class SuperdiveApp:
             ("千问实时音视频（Qwen Realtime，WebSocket）", "qwen_realtime"),
         ):
             rb = tk.Radiobutton(body, text=text, variable=mode, value=value, bg=BG, fg=TEXT, activebackground=BG,
-                                selectcolor=BG, highlightthickness=0, anchor="w", font=self._f(13, "bold"))
-            rb.pack(fill="x", pady=2)
+                                selectcolor=BG, highlightthickness=0, anchor="w", font=self._f(15, "bold"))
+            rb.pack(fill="x", pady=3)
 
         def field(parent_misc: tk.Misc, label: str, var: tk.StringVar, secret: bool = False) -> None:
-            tk.Label(parent_misc, text=label, bg=BG, fg=TEXT, font=self._f(12, "bold"), anchor="w").pack(
-                fill="x", pady=(10, 3))
+            tk.Label(parent_misc, text=label, bg=BG, fg=TEXT, font=self._f(14, "bold"), anchor="w").pack(
+                fill="x", pady=(11, 4))
             entry = tk.Entry(parent_misc, textvariable=var, bg=CARD, fg=TEXT, relief="flat", highlightthickness=1,
-                             highlightbackground=LINE, highlightcolor=PRIMARY, font=self._f(13), show="•" if secret else "")
-            entry.pack(fill="x", ipady=7)
+                             highlightbackground=LINE, highlightcolor=PRIMARY, font=self._f(16), show="•" if secret else "")
+            entry.pack(fill="x", ipady=8)
 
         openai_box = tk.Frame(body, bg=BG)
         field(openai_box, "Base URL（例如 https://api.openai.com/v1）", base)
@@ -786,8 +755,8 @@ class SuperdiveApp:
 
         notice = tk.Label(body, text="Key 只保存在本机此项目的 .env 里，不会写入 git 或日志。\n"
                                      "使用真实模型时，任务文本和屏幕截图会发送到你填写的服务商。实时模式全程复用同一个 WebSocket 会话。",
-                          bg=BG, fg="#94A3B8", font=self._f(11), justify="left", anchor="w", wraplength=565)
-        notice.pack(fill="x", pady=(12, 0))
+                          bg=BG, fg=MUTED, font=self._f(12), justify="left", anchor="w", wraplength=615)
+        notice.pack(fill="x", pady=(14, 0))
 
         buttons = tk.Frame(body, bg=BG)
         buttons.pack(fill="x", pady=(18, 0))
@@ -893,10 +862,10 @@ class SuperdiveApp:
             dlg.destroy()
 
         tk.Button(buttons, text="取消", command=dlg.destroy, bg="#E2E8F0", fg=TEXT, relief="flat", bd=0,
-                  padx=22, pady=8, cursor="hand2", font=self._f(13)).pack(side="right")
+                  padx=24, pady=10, cursor="hand2", font=self._f(15)).pack(side="right")
         tk.Button(buttons, text="保存", command=save, bg=PRIMARY, fg="#FFFFFF", activebackground=PRIMARY_DARK,
-                  activeforeground="#FFFFFF", relief="flat", bd=0, padx=26, pady=8, cursor="hand2",
-                  font=self._f(13, "bold")).pack(side="right", padx=(0, 10))
+                  activeforeground="#FFFFFF", relief="flat", bd=0, padx=28, pady=10, cursor="hand2",
+                  font=self._f(15, "bold")).pack(side="right", padx=(0, 12))
         dlg.bind("<Escape>", lambda _e: dlg.destroy())
         for radio in body.winfo_children():
             if isinstance(radio, tk.Radiobutton):
@@ -1309,8 +1278,8 @@ class SuperdiveApp:
 class TopBar:
     """A persistent, always-on-top command bar shaped like the official Skydive floating pill."""
 
-    WIDTH = 860
-    HEIGHT = 58
+    WIDTH = 1000
+    HEIGHT = 72
     PLACEHOLDER = "输入指令，例如：打开 WPS 并新建文档…"
 
     def __init__(self, app: SuperdiveApp) -> None:
@@ -1329,7 +1298,7 @@ class TopBar:
             self.win.configure(bg=DARK)
         screen_w = self.win.winfo_screenwidth()
         self.win.geometry("%dx%d+%d+%d" % (self.WIDTH, self.HEIGHT, max(0, (screen_w - self.WIDTH) // 2), 12))
-        self._icon = ImageTk.PhotoImage(_make_icon(26))
+        self._icon = ImageTk.PhotoImage(_make_icon(32))
         self._placeholder_visible = False
         self._pulse_on = False
         self._pulse_phase = 0
@@ -1355,7 +1324,7 @@ class TopBar:
         if not self._rounded:
             c.create_rectangle(0, 0, self.WIDTH, self.HEIGHT, fill=DARK, outline="")
             return
-        inset, radius = 2, 27
+        inset, radius = 2, 34
         x1, y1, x2, y2 = inset, inset + 1, self.WIDTH - inset, self.HEIGHT - inset
         points = [x1 + radius, y1, x2 - radius, y1, x2, y1, x2, y1 + radius,
                   x2, y2 - radius, x2, y2, x2 - radius, y2, x1 + radius, y2,
@@ -1366,50 +1335,50 @@ class TopBar:
         c.create_polygon(points, smooth=True, splinesteps=28, fill="#0B1220", outline="#2B3B57", width=1)
 
     def _flat_button(self, parent: tk.Misc, text: str, command: Any, *, fg: str = "#94A3B8",
-                     bg: str = DARK, pad: int = 8, bold: bool = False) -> tk.Button:
+                     bg: str = DARK, pad: int = 10, bold: bool = False) -> tk.Button:
         return tk.Button(
             parent, text=text, command=command, bg=bg, fg=fg, activebackground="#1E293B",
-            activeforeground="#F8FAFC", relief="flat", bd=0, highlightthickness=0, padx=pad, pady=4,
-            cursor="hand2", font=self.app._f(11, "bold" if bold else "normal"),
+            activeforeground="#F8FAFC", relief="flat", bd=0, highlightthickness=0, padx=pad, pady=6,
+            cursor="hand2", font=self.app._f(14, "bold" if bold else "normal"),
         )
 
     def _build_idle(self) -> None:
         frame = tk.Frame(self.container, bg=DARK)
         self.idle_frame = frame
-        tk.Label(frame, image=self._icon, bg=DARK).pack(side="left", padx=(4, 8))
+        tk.Label(frame, image=self._icon, bg=DARK).pack(side="left", padx=(8, 10))
         self.mode_btn = tk.Button(
             frame, text="mock · 预览 ▾", command=self.app.toggle_preview_from_bar, bg="#1E293B",
             fg="#CBD5E1", activebackground="#334155", activeforeground="#F8FAFC", relief="flat", bd=0,
-            highlightthickness=0, padx=9, pady=4, cursor="hand2", font=self.app._f(11, "bold"),
+            highlightthickness=0, padx=12, pady=6, cursor="hand2", font=self.app._f(14, "bold"),
         )
         self.mode_btn.pack(side="left")
-        self._flat_button(frame, "⋯", self._open_menu, pad=6).pack(side="right", padx=(2, 2))
-        self._flat_button(frame, "展开", self.app.show_main_window, pad=7).pack(side="right")
+        self._flat_button(frame, "⋯", self._open_menu, pad=9).pack(side="right", padx=(2, 2))
+        self._flat_button(frame, "展开", self.app.show_main_window, pad=11).pack(side="right")
         self.go_btn = tk.Button(
             frame, text="开始", command=self._submit, bg=PRIMARY, fg="#FFFFFF", activebackground=PRIMARY_DARK,
-            activeforeground="#FFFFFF", relief="flat", bd=0, highlightthickness=0, padx=13, pady=4,
-            cursor="hand2", font=self.app._f(11, "bold"),
+            activeforeground="#FFFFFF", relief="flat", bd=0, highlightthickness=0, padx=18, pady=6,
+            cursor="hand2", font=self.app._f(15, "bold"),
         )
-        self.go_btn.pack(side="right", padx=(0, 4))
+        self.go_btn.pack(side="right", padx=(0, 6))
         # Created here but packed only while "语音输入" is enabled.
         self.mic_btn = tk.Button(
             frame, text="语音", command=self.app.toggle_voice_input, bg="#1E293B", fg="#CBD5E1",
             activebackground="#334155", activeforeground="#F8FAFC", relief="flat", bd=0,
-            highlightthickness=0, padx=8, pady=4, cursor="hand2", font=self.app._f(11, "bold"),
+            highlightthickness=0, padx=12, pady=6, cursor="hand2", font=self.app._f(14, "bold"),
         )
         self.entry_var = tk.StringVar()
         self.entry = tk.Entry(
             frame, textvariable=self.entry_var, bg="#1E293B", fg="#F8FAFC", insertbackground="#F8FAFC",
-            relief="flat", bd=0, highlightthickness=0, font=self.app._f(13), width=16,
+            relief="flat", bd=0, highlightthickness=0, font=self.app._f(17), width=16,
         )
-        self.entry.pack(side="left", fill="x", expand=True, padx=(8, 6), ipady=5)
+        self.entry.pack(side="left", fill="x", expand=True, padx=(12, 8), ipady=7)
         self.entry.bind("<Return>", self._submit)
         # The placeholder is a separate overlay label, never text inside the Entry.
         # Entry content is always the user's actual task (white), so focus quirks cannot
         # leave typed text grey or make _task_text() think the field is still empty.
         self.placeholder_label = tk.Label(
-            frame, text=self.PLACEHOLDER, bg="#1E293B", fg="#64748B", anchor="w",
-            font=self.app._f(13), cursor="xterm",
+            frame, text=self.PLACEHOLDER, bg="#1E293B", fg="#94A3B8", anchor="w",
+            font=self.app._f(17), cursor="xterm",
         )
         self.placeholder_label.bind("<Button-1>", self._focus_entry)
         self.entry_var.trace_add("write", self._sync_placeholder)
@@ -1418,40 +1387,40 @@ class TopBar:
     def _build_running(self) -> None:
         frame = tk.Frame(self.container, bg=DARK)
         self.run_frame = frame
-        self.run_dot = tk.Canvas(frame, width=12, height=12, bg=DARK, highlightthickness=0)
+        self.run_dot = tk.Canvas(frame, width=14, height=14, bg=DARK, highlightthickness=0)
         self.run_dot.pack(side="left", padx=(8, 9))
         self._run_oval = self.run_dot.create_oval(2, 2, 10, 10, fill="#22C55E", outline="")
         self.run_title_var = tk.StringVar(value="")
         tk.Label(frame, textvariable=self.run_title_var, bg=DARK, fg="#F8FAFC",
-                 font=self.app._f(12, "bold")).pack(side="left")
-        self._flat_button(frame, "⋯", self._open_menu, pad=6).pack(side="right", padx=(2, 2))
-        self._flat_button(frame, "展开", self.app.show_main_window, pad=7).pack(side="right")
+                 font=self.app._f(15, "bold")).pack(side="left")
+        self._flat_button(frame, "⋯", self._open_menu, pad=9).pack(side="right", padx=(2, 2))
+        self._flat_button(frame, "展开", self.app.show_main_window, pad=11).pack(side="right")
         tk.Button(
             frame, text="停止  Esc×2", command=self.app.stop_session, bg="#EF4444", fg="#FFFFFF",
             activebackground="#DC2626", activeforeground="#FFFFFF", relief="flat", bd=0, highlightthickness=0,
-            padx=12, pady=3, cursor="hand2", font=self.app._f(11, "bold"),
-        ).pack(side="right", padx=(0, 4))
+            padx=14, pady=5, cursor="hand2", font=self.app._f(14, "bold"),
+        ).pack(side="right", padx=(0, 6))
         self.run_status_var = tk.StringVar(value="正在观察屏幕…")
-        tk.Label(frame, textvariable=self.run_status_var, bg=DARK, fg="#94A3B8", anchor="w",
-                 font=self.app._f(12)).pack(side="left", fill="x", expand=True, padx=(14, 6))
+        tk.Label(frame, textvariable=self.run_status_var, bg=DARK, fg="#CBD5E1", anchor="w",
+                 font=self.app._f(15)).pack(side="left", fill="x", expand=True, padx=(14, 6))
 
     def _build_result(self) -> None:
         frame = tk.Frame(self.container, bg=DARK)
         self.result_frame = frame
-        self.result_dot = tk.Canvas(frame, width=12, height=12, bg=DARK, highlightthickness=0)
+        self.result_dot = tk.Canvas(frame, width=14, height=14, bg=DARK, highlightthickness=0)
         self.result_dot.pack(side="left", padx=(8, 9))
         self._result_oval = self.result_dot.create_oval(2, 2, 10, 10, fill="#22C55E", outline="")
         self.result_var = tk.StringVar(value="")
         tk.Label(frame, textvariable=self.result_var, bg=DARK, fg="#F8FAFC", anchor="w",
-                 font=self.app._f(12)).pack(side="left", fill="x", expand=True, padx=(0, 6))
-        self._flat_button(frame, "⋯", self._open_menu, pad=6).pack(side="right", padx=(2, 2))
-        self._flat_button(frame, "展开", self.app.show_main_window, pad=7).pack(side="right")
+                 font=self.app._f(15)).pack(side="left", fill="x", expand=True, padx=(0, 6))
+        self._flat_button(frame, "⋯", self._open_menu, pad=9).pack(side="right", padx=(2, 2))
+        self._flat_button(frame, "展开", self.app.show_main_window, pad=11).pack(side="right")
         self.continue_btn = tk.Button(
             frame, text="新任务", command=self._new_task, bg="#1E293B", fg="#E2E8F0", activebackground="#334155",
-            activeforeground="#FFFFFF", relief="flat", bd=0, highlightthickness=0, padx=12, pady=4,
-            cursor="hand2", font=self.app._f(11, "bold"),
+            activeforeground="#FFFFFF", relief="flat", bd=0, highlightthickness=0, padx=14, pady=6,
+            cursor="hand2", font=self.app._f(14, "bold"),
         )
-        self.continue_btn.pack(side="right", padx=(0, 4))
+        self.continue_btn.pack(side="right", padx=(0, 6))
 
     def _open_menu(self) -> None:
         if self._menu is not None:
@@ -1461,7 +1430,7 @@ class TopBar:
                 pass
         menu = tk.Menu(
             self.win, tearoff=0, bg="#111C2E", fg="#E2E8F0", activebackground=PRIMARY,
-            activeforeground="#FFFFFF", bd=0, activeborderwidth=0, font=self.app._f(11),
+            activeforeground="#FFFFFF", bd=0, activeborderwidth=0, font=self.app._f(14),
         )
         menu.add_command(label="展开主窗口", command=self.app.show_main_window)
         menu.add_command(label="隐藏顶部小框", command=self.hide)
@@ -1473,7 +1442,7 @@ class TopBar:
         menu.add_command(label="退出 Superdive", command=self.app.quit_app)
         self._menu = menu
         try:
-            x = self.win.winfo_rootx() + self.WIDTH - 208
+            x = self.win.winfo_rootx() + self.WIDTH - 240
             y = self.win.winfo_rooty() + self.HEIGHT - 4
             menu.tk_popup(x, y)
         finally:
