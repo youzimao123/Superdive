@@ -16,6 +16,7 @@ from .capture import capture_once
 from .config import load_dotenv
 from .loop import LoopResult, run_task
 from .planner import MockPlanner, OpenAICompatiblePlanner
+from .realtime import DEFAULT_REALTIME_MODEL, DEFAULT_REALTIME_REGION, QwenRealtimePlanner
 from .safety import KillSwitch
 from .capture import ScreenSampler
 
@@ -33,14 +34,22 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--version", action="version", version="superdive " + __version__)
     parser.add_argument("--task", help="要给 Superdive 的任务，例如：打开记事本输入 hello")
-    parser.add_argument("--planner", choices=("openai", "mock"), default="openai",
-                        help="openai = OpenAI 兼容的视觉模型端点；mock = 本地假规划器（离线测试用）")
+    parser.add_argument("--planner", choices=("openai", "mock", "qwen_realtime"), default="openai",
+                        help="openai = Chat Completions 视觉端点；qwen_realtime = 千问实时 WebSocket；mock = 离线测试")
     parser.add_argument("--base-url", default=os.environ.get("SUPERDIVE_BASE_URL", "https://api.openai.com/v1"),
                         help="OpenAI 兼容接口的 base URL，默认读 SUPERDIVE_BASE_URL")
     parser.add_argument("--model", default=os.environ.get("SUPERDIVE_MODEL", ""),
                         help="支持图片输入的模型名，默认读 SUPERDIVE_MODEL")
     parser.add_argument("--api-key-env", default="SUPERDIVE_API_KEY",
                         help="保存 API Key 的环境变量名（默认 SUPERDIVE_API_KEY）")
+    parser.add_argument("--realtime-model", default=os.environ.get("SUPERDIVE_REALTIME_MODEL", DEFAULT_REALTIME_MODEL),
+                        help="千问实时模型名（默认读 SUPERDIVE_REALTIME_MODEL）")
+    parser.add_argument("--realtime-workspace", default=os.environ.get("SUPERDIVE_REALTIME_WORKSPACE", ""),
+                        help="千问实时业务空间 ID（默认读 SUPERDIVE_REALTIME_WORKSPACE）")
+    parser.add_argument("--realtime-region", default=os.environ.get("SUPERDIVE_REALTIME_REGION", DEFAULT_REALTIME_REGION),
+                        help="千问实时地域：cn-beijing 或 ap-southeast-1")
+    parser.add_argument("--realtime-api-key-env", default="SUPERDIVE_REALTIME_API_KEY",
+                        help="保存千问实时 API Key 的环境变量名")
     parser.add_argument("--fps", type=float, default=2.0, help="后台截屏频率，0.1–10，默认 2.0")
     parser.add_argument("--max-width", type=int, default=1280, help="发给模型的截图最大宽度，默认 1280")
     parser.add_argument("--jpeg-quality", type=int, default=70, help="截图 JPEG 质量，默认 70")
@@ -160,6 +169,20 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.planner == "mock":
         planner: Any = MockPlanner()
+    elif args.planner == "qwen_realtime":
+        rt_key = os.environ.get(args.realtime_api_key_env, "").strip()
+        if not rt_key:
+            print("没有找到千问实时配置。\n"
+                  "  至少需要百炼 API Key：SUPERDIVE_REALTIME_API_KEY；业务空间 ID（SUPERDIVE_REALTIME_WORKSPACE）推荐填写，不填会走共享网关。\n"
+                  "  也可以在 GUI 的「模型设置 → 千问实时音视频」里填写。\n"
+                  "  没有 Key 可以先用 --planner mock 离线试跑。", file=sys.stderr)
+            return _finish(2, interactive)
+        planner = QwenRealtimePlanner(
+            api_key=rt_key,
+            workspace=args.realtime_workspace,
+            model=args.realtime_model or DEFAULT_REALTIME_MODEL,
+            region=args.realtime_region or DEFAULT_REALTIME_REGION,
+        )
     else:
         api_key = _resolve_openai_key(args.api_key_env)
         if not api_key:
@@ -261,6 +284,9 @@ def main(argv: list[str] | None = None) -> int:
         sampler.stop()
         if kill_switch is not None:
             kill_switch.stop()
+        close = getattr(planner, "close", None)
+        if callable(close):
+            close()
 
     print("")
     if result.status == "done":

@@ -1,0 +1,289 @@
+import base64
+import io
+import json
+import time
+import unittest
+
+from PIL import Image
+
+from superdive.actions import normalize_action
+from superdive.capture import Frame
+from superdive.planner import PlannerError
+from superdive.realtime import (
+    DEFAULT_REALTIME_MODEL,
+    QwenRealtimePlanner,
+    TOOL_NAME,
+    _MAX_IMAGE_B64_BYTES,
+    _encode_screenshot,
+)
+
+
+def make_frame(width=1920, height=1200, noise=False):
+    if noise:
+        image = Image.effect_noise((width, height), 80).convert("RGB")
+    else:
+        image = Image.new("RGB", (width, height), (30, 80, 140))
+    buffer = io.BytesIO()
+    image.save(buffer, format="JPEG", quality=80)
+    data = buffer.getvalue()
+    return Frame(index=1, captured_at=time.time(), width=width, height=height,
+                 screen_width=width, screen_height=height, cursor=(0, 0), digest="test", jpeg=data)
+
+
+class FakeSession:
+    def __init__(self, events):
+        self.scripted = list(events)
+        self.calls = []
+        self.closed = False
+        self.connected = False
+
+    def connect(self):
+        self.connected = True
+        return self
+
+    def events(self):
+        for event in self.scripted:
+            yield event
+
+    def update_session(self, **kwargs):
+        self.calls.append(("update_session", kwargs))
+
+    def create_item(self, item):
+        self.calls.append(("create_item", item))
+
+    def append_audio(self, audio_b64):
+        self.calls.append(("append_audio", audio_b64))
+
+    def append_video(self, video_b64):
+        self.calls.append(("append_video", video_b64))
+
+    def commit(self):
+        self.calls.append(("commit", None))
+
+    def create_response(self, *args, **kwargs):
+        self.calls.append(("create_response", (args, kwargs)))
+
+    def close(self):
+        self.closed = True
+
+    def named(self, name):
+        return [payload for kind, payload in self.calls if kind == name]
+
+
+def tool_done(call_id, payload):
+    return {
+        "type": "response.function_call_arguments.done",
+        "call_id": call_id,
+        "name": TOOL_NAME,
+        "arguments": json.dumps(payload, ensure_ascii=False),
+    }
+
+
+class QwenRealtimePlannerTests(unittest.TestCase):
+    def make_planner(self, events):
+        session = FakeSession(events)
+        planner = QwenRealtimePlanner(
+            api_key="test-key", workspace="ws-test", session_factory=lambda: session,
+        )
+        return planner, session
+
+    def test_first_plan_uses_text_image_tools_and_returns_action(self):
+        events = [
+            {"type": "session.created"},
+            {"type": "session.updated", "session": {}},
+            {"type": "response.created", "response": {"id": "r1"}},
+            # Qwen3.8 returns normalized 0..1000 coordinates, not pixels.
+            tool_done("call_1", {"thought": "Click the input box", "action": "click", "x": 550, "y": 622}),
+            {"type": "response.done", "response": {"id": "r1", "output": []}},
+            {"type": "response.created", "response": {"id": "r2"}},
+            tool_done("call_2", {"thought": "Done", "action": "done", "summary": "sent hello"}),
+            {"type": "response.done", "response": {"id": "r2", "output": []}},
+        ]
+        planner, session = self.make_planner(events)
+        frame = make_frame()
+
+        action = planner.plan("打开豆包发你好", frame, [], dry_run=False)
+        self.assertEqual(normalize_action(action), {
+            "action": "click", "thought": "Click the input box", "x": 1056.0, "y": 746.4,
+        })
+        self.assertEqual(planner.last_timing["image_width"], 1280)
+        self.assertEqual(planner.last_timing["image_height"], 800)
+        self.assertEqual(planner.name, "qwen-realtime:" + DEFAULT_REALTIME_MODEL)
+        self.assertTrue(session.connected)
+        update = session.named("update_session")[0]
+        self.assertEqual(update["output_modalities"], ["text"])
+        self.assertFalse(update["enable_turn_detection"])
+        self.assertEqual(update["tools"][0]["function"]["name"], TOOL_NAME)
+        self.assertEqual(update["tools"][0]["type"], "function")
+        self.assertIn("action", update["tools"][0]["function"]["parameters"]["properties"])
+        self.assertIn("computer_action", update["instructions"])
+        self.assertFalse(update["enable_search"])
+
+        task_item = session.named("create_item")[0]
+        self.assertEqual(task_item["type"], "message")
+        self.assertEqual(task_item["content"][0]["type"], "input_text")
+        self.assertEqual(task_item["content"][0]["text"], "打开豆包发你好")
+
+        kinds = [kind for kind, _ in session.calls]
+        self.assertLess(kinds.index("append_audio"), kinds.index("append_video"))
+        self.assertEqual(kinds.count("append_audio"), 1)
+        first_video = session.named("append_video")[0]
+        self.assertLessEqual(len(first_video), _MAX_IMAGE_B64_BYTES)
+        self.assertEqual(base64.b64decode(first_video)[:2], b"\xff\xd8")
+        self.assertEqual(kinds.count("commit"), 1)
+        self.assertEqual(len(session.named("create_response")), 1)
+
+        # Second turn sends the real action result and a fresh frame, not the task again.
+        action2 = planner.plan("打开豆包发你好", make_frame(), [
+            {"action": action, "result": "clicked screen (1333, 1240)"},
+        ], dry_run=False)
+        self.assertEqual(action2["action"], "done")
+        items = session.named("create_item")
+        self.assertEqual(len(items), 2)
+        self.assertEqual(items[1], {
+            "type": "function_call_output",
+            "call_id": "call_1",
+            "output": "clicked screen (1333, 1240)",
+        })
+        self.assertEqual(len(session.named("append_video")), 2)
+        self.assertEqual(len(session.named("append_audio")), 2)
+        self.assertEqual(len(session.named("create_response")), 2)
+        # The live service requires an audio append before EVERY image append.
+        kinds = [kind for kind, _ in session.calls]
+        video_positions = [i for i, kind in enumerate(kinds) if kind == "append_video"]
+        self.assertEqual(kinds[video_positions[1] - 1], "append_audio")
+        planner.close()
+        self.assertTrue(session.closed)
+
+    def test_text_only_reply_is_a_clear_error(self):
+        events = [
+            {"type": "session.updated", "session": {}},
+            {"type": "response.text.delta", "delta": "I will click the input box."},
+            {"type": "response.done", "response": {"id": "r1", "output": []}},
+        ]
+        planner, session = self.make_planner(events)
+        with self.assertRaises(PlannerError) as ctx:
+            planner.plan("打开豆包发你好", make_frame(), [], dry_run=True)
+        self.assertIn("没有调用", str(ctx.exception))
+        self.assertIn("I will click", str(ctx.exception))
+        planner.close()
+        self.assertTrue(session.closed)
+
+    def test_bare_json_reply_is_accepted_as_fallback_and_result_fed_back(self):
+        events = [
+            {"type": "session.updated", "session": {}},
+            {"type": "response.text.delta", "delta": '{"thought":"Click input","action":"click","x":550,"y":622}'},
+            {"type": "response.done", "response": {"id": "r1", "output": []}},
+            {"type": "response.text.delta", "delta": '{"thought":"Done","action":"done","summary":"sent"}'},
+            {"type": "response.done", "response": {"id": "r2", "output": []}},
+        ]
+        planner, session = self.make_planner(events)
+        action = planner.plan("打开豆包发你好", make_frame(), [], dry_run=True)
+        self.assertEqual(normalize_action(action)["action"], "click")
+        self.assertEqual(action["x"], 1056.0)
+        self.assertTrue(planner._pending_text_reply)
+
+        action2 = planner.plan("打开豆包发你好", make_frame(), [
+            {"action": action, "result": "clicked screen (1418, 1251)"},
+        ], dry_run=True)
+        self.assertEqual(action2["action"], "done")
+        message = session.named("create_item")[-1]
+        self.assertEqual(message["type"], "message")
+        self.assertIn("Result of your previous action: clicked screen (1418, 1251)",
+                      message["content"][0]["text"])
+        self.assertEqual(len([i for i in session.named("create_item") if i["type"] == "function_call_output"]), 0)
+        planner.close()
+
+    def test_error_event_surfaces_code_and_message(self):
+        events = [
+            {"type": "session.updated", "session": {}},
+            {"type": "error", "error": {"code": "InvalidParameter", "message": "tools is invalid"}},
+        ]
+        planner, session = self.make_planner(events)
+        with self.assertRaises(PlannerError) as ctx:
+            planner.plan("打开豆包", make_frame(), [], dry_run=True)
+        self.assertIn("InvalidParameter", str(ctx.exception))
+        self.assertIn("tools is invalid", str(ctx.exception))
+        planner.close()
+
+    def test_invalid_tool_arguments_are_rejected(self):
+        events = [
+            {"type": "session.updated", "session": {}},
+            {"type": "response.function_call_arguments.done", "call_id": "c1",
+             "name": TOOL_NAME, "arguments": "{not json"},
+            {"type": "response.done", "response": {"id": "r1", "output": []}},
+        ]
+        planner, session = self.make_planner(events)
+        with self.assertRaises(PlannerError) as ctx:
+            planner.plan("打开豆包", make_frame(), [], dry_run=True)
+        self.assertIn("不是合法 JSON", str(ctx.exception))
+        planner.close()
+
+    def test_out_of_range_normalized_coordinate_is_rejected(self):
+        events = [
+            {"type": "session.updated", "session": {}},
+            tool_done("c1", {"action": "click", "x": 1500, "y": 500}),
+            {"type": "response.done", "response": {"id": "r1", "output": []}},
+        ]
+        planner, session = self.make_planner(events)
+        with self.assertRaises(PlannerError) as ctx:
+            planner.plan("打开豆包", make_frame(), [], dry_run=True)
+        self.assertIn("0–1000", str(ctx.exception))
+        planner.close()
+
+    def test_rotates_session_and_carries_history_after_turn_limit(self):
+        sessions = []
+
+        def factory():
+            prefix = "s%d" % len(sessions)
+            events = [{"type": "session.updated", "session": {}}]
+            for index in range(2):
+                events.append(tool_done("%s-c%d" % (prefix, index), {"action": "wait", "seconds": 0.2}))
+                events.append({"type": "response.done", "response": {"id": "%s-r%d" % (prefix, index), "output": []}})
+            session = FakeSession(events)
+            sessions.append(session)
+            return session
+
+        planner = QwenRealtimePlanner(
+            api_key="key", workspace="", max_turns_per_session=2, session_factory=factory,
+        )
+        history = []
+        for _ in range(5):
+            action = planner.plan("打开豆包发你好", make_frame(), history, dry_run=True)
+            self.assertEqual(action["action"], "wait")
+            history.append({"action": action, "result": "waited 0.20s"})
+
+        # Turns 1-2 use session 1, turns 3-4 session 2, turn 5 session 3.
+        self.assertEqual(len(sessions), 3)
+        self.assertTrue(sessions[0].closed)
+        self.assertTrue(sessions[1].closed)
+        self.assertFalse(sessions[2].closed)
+        first_msg = sessions[1].named("create_item")[0]["content"][0]["text"]
+        self.assertIn("打开豆包发你好", first_msg)
+        self.assertIn("Recent executed steps", first_msg)
+        self.assertIn("waited 0.20s", first_msg)
+        # A recycled session starts with a normal user message, not function_call_output.
+        self.assertEqual(sessions[1].named("create_item")[0]["type"], "message")
+        planner.close()
+        self.assertTrue(sessions[2].closed)
+
+    def test_requires_key_but_workspace_is_optional(self):
+        with self.assertRaises(PlannerError):
+            QwenRealtimePlanner(api_key="", workspace="ws", session_factory=lambda: FakeSession([]))
+        planner = QwenRealtimePlanner(api_key="key", workspace="", session_factory=lambda: FakeSession([]))
+        self.assertIsNone(planner.workspace)
+
+    def test_large_frame_is_compressed_under_protocol_limits(self):
+        frame = make_frame(noise=True)
+        self.assertGreater(len(frame.jpeg), 190 * 1000)
+        encoded = _encode_screenshot(frame)
+        self.assertLessEqual(len(encoded), _MAX_IMAGE_B64_BYTES)
+        raw = base64.b64decode(encoded)
+        self.assertLessEqual(len(raw), 190 * 1000)
+        image = Image.open(io.BytesIO(raw))
+        self.assertLessEqual(image.width, 1280)
+        self.assertEqual(image.format, "JPEG")
+
+
+if __name__ == "__main__":
+    unittest.main()

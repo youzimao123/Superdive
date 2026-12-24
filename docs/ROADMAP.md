@@ -2,7 +2,7 @@
 
 目标：在 Windows 上独立运行的 **OpenAI Skydive 高保真复刻**——顶部常驻输入条、边看边做、随时打断改向、屏幕教学层；自有品牌与实现，不使用官方闭源服务或资源。
 
-当前状态：**v0.2.6：M1 外壳；M2 流式/计时/延迟诊断；DeepSeek 思考兼容；动作后稳定窗 + launch 优先；launch 后自动切目标窗口到前台；增加火山方舟地址/Realtime 型号校验与豆包视觉模型配置指引。**
+当前状态：**v0.3.0：M1 外壳；M2 流式/计时/延迟诊断；动作后稳定窗 + launch 优先 + launch 置前；M3 实时适配第一版（千问 Omni Realtime WebSocket、文字指令、屏幕帧、`computer_action` 工具调用，无麦克风）。已用真实百炼 Key 实测：`打开豆包发你好` 5 步 12.4s 完成；修复了归一化坐标换算、每步静音前置、8 轮会话上限轮换、裸 JSON 回退。**
 
 ## 已完成
 
@@ -78,6 +78,20 @@
 - [x] 正确配置记录：`https://ark.cn-beijing.volces.com/api/v3`；模型需在方舟控制台开通（示例视觉模型 `doubao-seed-2-2-turbo-261215` / `doubao-seed-evolving`）
 - [x] 实测当前账号的火山 Key 在正确 Ark `/models` 可用（HTTP 200，55 个目录模型），但上述两个视觉模型尚未开通（`ModelNotOpen`）；`Doubao-Seed-Realtime-1.0` 不在 Ark Chat 模型目录里
 
+### v0.3.0 千问实时适配第一版（2026-12-24，实验性）
+
+- [x] 新增 `superdive/realtime.py`：`QwenRealtimePlanner` 使用 DashScope SDK 2.1.7 的 `client.audio.realtime.connect`（有 workspace 走业务空间专属网关，无 workspace 走共享网关；`omni_v38` 协议）
+- [x] 文字下指令：`conversation.item.create` + `input_text`；模型只输出 `text`，手动模式关闭 VAD
+- [x] 屏幕帧：每步把截图重采样成 ≤1280 宽、base64 ≤256KB 的 JPEG，`input_image_buffer.append`；每次发图前发送 100ms 静音 PCM（真机验证：每次都需要，不是只在首次；不采集麦克风）
+- [x] 工具调用：`computer_action` 单工具（OpenAI 风格嵌套 `type=function` schema），等待 `response.function_call_arguments.done` 与 `response.done`；只接受一个调用，解析失败/散文文本/多调用都报明确错误；裸 JSON 合法 action 可回退接受
+- [x] 坐标换算：真实探针发现 qwen3.8-omni-flash-realtime 返回 0–1000 归一化坐标，planner 按原帧宽高换算（547,778 → 1050.24,933.6），越界坐标拒绝
+- [x] 同一 WebSocket 会话内用 `function_call_output` 回传上一步真实结果，再发新帧、提交、请求下一步；`close()` 在 worker 结束时收尾
+- [x] 8 轮会话上限处理：真机第 9 轮必现 `Turn queue overflow: capacity=8`，改为每 8 轮主动换新会话，把原任务和最近 6 步执行摘要作为新会话首条用户消息（真机 11 轮 wait→done 通过）
+- [x] GUI 第三模式「千问实时音视频（Qwen Realtime，WebSocket）」+ 独立百炼 Key/业务空间/地域/模型字段；`.env` 记住 `SUPERDIVE_PLANNER=qwen_realtime`；CLI 支持 `--planner qwen_realtime`
+- [x] 9 个 fake-session 单测：会话配置/工具 schema、静音先于图、工具结果回传、散文回复/非法 JSON/错误事件、截图压缩到协议限制内、归一化坐标与越界拒绝、8 轮后轮换并携带历史、裸 JSON 回退
+- [x] **真实百炼 Key 端到端验证**：`runs/20261224-163216`，任务「打开豆包发你好」，5 步 12.4s：launch 豆包 → click 输入框 → type 你好 → click 发送 → done；另截屏 `runs/state-after-live-success.jpg` 确认豆包中出现“你好”及回复。首步约 2.9–3.5s，第二步 TTFB 0.156s / 总 1.11s
+- [ ] 连续推帧/流式多动作、语音输入/播报、断线重连与取消；当前仍是一步一等待
+
 ## 下一步
 
 ### M2 实时循环（更接近官方速度）
@@ -85,6 +99,7 @@
 - [x] 模型调用期间截图线程继续积累最新画面（沿用后台 2 fps 采样）
 - [ ] 推理/动作批处理或投机执行：一次请求规划多个动作并按观察结果校正，减少模型往返次数
 - [ ] 超时/取消/改向语义（当前 stop_event 只能在每步之间/模型返回后生效）
+- [ ] 实时模式连续推帧 + 工具调用取消，进一步减少等待（v0.3.0 是每步一帧一响应；已复用会话/轮换）
 - [ ] 帧间差异检测：画面没变时不重复调用模型
 - [ ] 请求重试、失败恢复、成本/token 统计
 - [ ] 真实模型评测：固定桌面任务集，记录成功率、步数、耗时
@@ -94,7 +109,7 @@
 - [ ] 顶部条麦克风入口与倾听/停止状态
 - [ ] 本地语音活动检测 + 实时识别，停顿后提交；边说边做
 - [ ] 播报（TTS）、语音/文字随时切换、语音打断
-- [ ] 接入支持实时音频/视频的模型端点（如有）
+- [x] 接入支持实时音频/视频的模型端点骨架（千问 `qwen3.8-omni-flash-realtime`；v0.3.0 仅文字输入和屏幕帧，麦克风/语音仍后置）
 
 ### M4 屏幕教学层
 

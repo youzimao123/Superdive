@@ -25,6 +25,7 @@ from .desktop import HotkeyListener, SingleInstance, TrayIcon
 from .loop import LoopResult, run_task
 from .overlay import ObservationOverlay
 from .planner import MockPlanner, OpenAICompatiblePlanner
+from .realtime import DEFAULT_REALTIME_MODEL, DEFAULT_REALTIME_REGION, QwenRealtimePlanner
 from .safety import KillSwitch
 
 BG = "#F4F6FB"
@@ -188,6 +189,12 @@ class SuperdiveApp:
         return (self.family, -abs(int(size)), weight)
 
     def _default_planner(self) -> str:
+        saved = os.environ.get("SUPERDIVE_PLANNER", "").strip().lower()
+        if saved in ("mock", "openai", "qwen_realtime"):
+            return saved
+        if (os.environ.get("SUPERDIVE_REALTIME_API_KEY", "").strip()
+                and os.environ.get("SUPERDIVE_REALTIME_WORKSPACE", "").strip()):
+            return "qwen_realtime"
         if os.environ.get("SUPERDIVE_API_KEY", "").strip() and os.environ.get("SUPERDIVE_MODEL", "").strip():
             return "openai"
         return "mock"
@@ -338,6 +345,20 @@ class SuperdiveApp:
             self.model_dot.create_oval(2, 2, 12, 12, fill=PURPLE, outline="")
             self.model_title.set("离线演示模型（mock）")
             self.model_sub.set("不联网、不计费；点右侧「模型设置」可接真实的视觉模型")
+        elif self.planner_mode.get() == "qwen_realtime":
+            model = os.environ.get("SUPERDIVE_REALTIME_MODEL", DEFAULT_REALTIME_MODEL).strip() or DEFAULT_REALTIME_MODEL
+            key = os.environ.get("SUPERDIVE_REALTIME_API_KEY", "").strip()
+            workspace = os.environ.get("SUPERDIVE_REALTIME_WORKSPACE", "").strip()
+            region = os.environ.get("SUPERDIVE_REALTIME_REGION", DEFAULT_REALTIME_REGION).strip() or DEFAULT_REALTIME_REGION
+            if model and key:
+                self.model_dot.create_oval(2, 2, 12, 12, fill=GREEN, outline="")
+                self.model_title.set("%s  ✓ 已配置" % model)
+                self.model_sub.set("千问实时 WebSocket · 业务空间 %s · %s · 文字/屏幕帧/工具调用（无麦克风）" % (
+                    workspace or "未填（共享网关）", region))
+            else:
+                self.model_dot.create_oval(2, 2, 12, 12, fill=AMBER, outline="")
+                self.model_title.set("千问实时模型尚未配置")
+                self.model_sub.set("点「模型设置」→ 千问实时音视频，填写百炼 API Key、业务空间 ID 和地域")
         else:
             model = os.environ.get("SUPERDIVE_MODEL", "").strip()
             key = os.environ.get("SUPERDIVE_API_KEY", "").strip()
@@ -492,7 +513,7 @@ class SuperdiveApp:
         dlg.configure(bg=BG)
         dlg.resizable(False, False)
         dlg.transient(self.root)
-        w, h = 610, 500
+        w, h = 630, 590
         x = self.root.winfo_rootx() + (1180 - w) // 2
         y = self.root.winfo_rooty() + (840 - h) // 2
         dlg.geometry("%dx%d+%d+%d" % (w, h, x, y))
@@ -503,37 +524,63 @@ class SuperdiveApp:
         model = tk.StringVar(value=os.environ.get("SUPERDIVE_MODEL", ""))
         key_value = os.environ.get("SUPERDIVE_API_KEY", "")
         key = tk.StringVar(value=key_value)
+        rt_model = tk.StringVar(value=os.environ.get("SUPERDIVE_REALTIME_MODEL", DEFAULT_REALTIME_MODEL))
+        rt_workspace = tk.StringVar(value=os.environ.get("SUPERDIVE_REALTIME_WORKSPACE", ""))
+        rt_region = tk.StringVar(value=os.environ.get("SUPERDIVE_REALTIME_REGION", DEFAULT_REALTIME_REGION))
+        rt_key = tk.StringVar(value=os.environ.get("SUPERDIVE_REALTIME_API_KEY", ""))
 
         body = tk.Frame(dlg, bg=BG)
         body.pack(fill="both", expand=True, padx=30, pady=24)
         tk.Label(body, text="模型设置", bg=BG, fg=TEXT, font=self._f(22, "bold"), anchor="w").pack(fill="x")
-        tk.Label(body, text="离线演示不需要 Key；真实模型需要一个支持图片输入的 OpenAI 兼容接口。",
-                 bg=BG, fg=MUTED, font=self._f(12), anchor="w").pack(fill="x", pady=(4, 14))
+        tk.Label(body, text="离线演示不需要 Key；Chat 用 OpenAI 兼容视觉接口；实时用千问 Omni Realtime（文字 + 屏幕帧 + 工具调用，无麦克风）。",
+                 bg=BG, fg=MUTED, font=self._f(12), anchor="w", justify="left", wraplength=565).pack(fill="x", pady=(4, 12))
 
-        for text, value in (("离线演示（mock）", "mock"), ("OpenAI 兼容视觉模型", "openai")):
+        for text, value in (
+            ("离线演示（mock）", "mock"),
+            ("OpenAI 兼容视觉模型（Chat，带思考兼容）", "openai"),
+            ("千问实时音视频（Qwen Realtime，WebSocket）", "qwen_realtime"),
+        ):
             rb = tk.Radiobutton(body, text=text, variable=mode, value=value, bg=BG, fg=TEXT, activebackground=BG,
                                 selectcolor=BG, highlightthickness=0, anchor="w", font=self._f(13, "bold"))
             rb.pack(fill="x", pady=2)
 
-        def field(label: str, var: tk.StringVar, secret: bool = False) -> None:
-            tk.Label(body, text=label, bg=BG, fg=TEXT, font=self._f(12, "bold"), anchor="w").pack(
+        def field(parent_misc: tk.Misc, label: str, var: tk.StringVar, secret: bool = False) -> None:
+            tk.Label(parent_misc, text=label, bg=BG, fg=TEXT, font=self._f(12, "bold"), anchor="w").pack(
                 fill="x", pady=(10, 3))
-            entry = tk.Entry(body, textvariable=var, bg=CARD, fg=TEXT, relief="flat", highlightthickness=1,
+            entry = tk.Entry(parent_misc, textvariable=var, bg=CARD, fg=TEXT, relief="flat", highlightthickness=1,
                              highlightbackground=LINE, highlightcolor=PRIMARY, font=self._f(13), show="•" if secret else "")
             entry.pack(fill="x", ipady=7)
 
-        field("Base URL（例如 https://api.openai.com/v1）", base)
-        field("模型名（必须支持图片输入）", model)
-        field("API Key", key, secret=True)
-        tk.Label(body, text="Key 只保存在本机此项目的 .env 里，不会写入 git 或日志。\n"
-                            "但使用真实模型时，任务文本和屏幕截图会发送到你填写的服务商。",
-                 bg=BG, fg="#94A3B8", font=self._f(11), justify="left", anchor="w").pack(fill="x", pady=(14, 0))
+        openai_box = tk.Frame(body, bg=BG)
+        field(openai_box, "Base URL（例如 https://api.openai.com/v1）", base)
+        field(openai_box, "模型名（必须支持图片输入，不能填 Realtime 型号）", model)
+        field(openai_box, "API Key", key, secret=True)
+
+        realtime_box = tk.Frame(body, bg=BG)
+        field(realtime_box, "实时模型名（默认 qwen3.8-omni-flash-realtime）", rt_model)
+        field(realtime_box, "百炼业务空间 ID（可选，推荐；不填走共享网关）", rt_workspace)
+        field(realtime_box, "地域（cn-beijing 或 ap-southeast-1）", rt_region)
+        field(realtime_box, "百炼 API Key（sk-…）", rt_key, secret=True)
+
+        notice = tk.Label(body, text="Key 只保存在本机此项目的 .env 里，不会写入 git 或日志。\n"
+                                     "使用真实模型时，任务文本和屏幕截图会发送到你填写的服务商。实时模式全程复用同一个 WebSocket 会话。",
+                          bg=BG, fg="#94A3B8", font=self._f(11), justify="left", anchor="w", wraplength=565)
+        notice.pack(fill="x", pady=(12, 0))
 
         buttons = tk.Frame(body, bg=BG)
         buttons.pack(fill="x", pady=(18, 0))
 
+        def apply_mode() -> None:
+            openai_box.pack_forget()
+            realtime_box.pack_forget()
+            if mode.get() == "openai":
+                openai_box.pack(fill="x", before=notice)
+            elif mode.get() == "qwen_realtime":
+                realtime_box.pack(fill="x", before=notice)
+
         def save() -> None:
             selected = mode.get()
+            updates: dict[str, str] = {}
             if selected == "openai":
                 base_value = base.get().strip() or "https://api.openai.com/v1"
                 model_value = model.get().strip()
@@ -570,18 +617,55 @@ class SuperdiveApp:
                         parent=dlg,
                     )
                     return
-                try:
-                    update_dotenv(self.env_path, {
-                        "SUPERDIVE_BASE_URL": base_value,
-                        "SUPERDIVE_MODEL": model_value,
-                        "SUPERDIVE_API_KEY": key_out,
-                    })
-                except OSError as exc:
-                    messagebox.showerror("保存失败", "无法写入 .env：%s" % exc, parent=dlg)
+                updates = {
+                    "SUPERDIVE_PLANNER": "openai",
+                    "SUPERDIVE_BASE_URL": base_value,
+                    "SUPERDIVE_MODEL": model_value,
+                    "SUPERDIVE_API_KEY": key_out,
+                }
+            elif selected == "qwen_realtime":
+                rt_model_value = rt_model.get().strip() or DEFAULT_REALTIME_MODEL
+                rt_workspace_value = rt_workspace.get().strip()
+                rt_region_value = (rt_region.get().strip() or DEFAULT_REALTIME_REGION).lower()
+                rt_key_value = rt_key.get().strip()
+                if not rt_key_value:
+                    messagebox.showwarning(
+                        "还缺实时配置",
+                        "Qwen 实时模型需要百炼 API Key。\n\n"
+                        "在阿里云百炼控制台创建 API Key 后填到这里。业务空间 ID 推荐填写以获得更稳定的专属网关；不填会走共享网关。",
+                        parent=dlg,
+                    )
                     return
-                os.environ["SUPERDIVE_BASE_URL"] = base_value
-                os.environ["SUPERDIVE_MODEL"] = model_value
-                os.environ["SUPERDIVE_API_KEY"] = key_out
+                if "realtime" not in rt_model_value.lower():
+                    messagebox.showwarning(
+                        "这不是实时模型",
+                        "这个选项走 WebSocket 实时会话，请填写实时模型，例如 qwen3.8-omni-flash-realtime。",
+                        parent=dlg,
+                    )
+                    return
+                if rt_region_value not in ("cn-beijing", "ap-southeast-1"):
+                    messagebox.showwarning(
+                        "地域名不支持",
+                        "当前支持华北2（北京）cn-beijing，或新加坡 ap-southeast-1。\n"
+                        "Key 必须与所选地域对应。",
+                        parent=dlg,
+                    )
+                    return
+                updates = {
+                    "SUPERDIVE_PLANNER": "qwen_realtime",
+                    "SUPERDIVE_REALTIME_MODEL": rt_model_value,
+                    "SUPERDIVE_REALTIME_WORKSPACE": rt_workspace_value,
+                    "SUPERDIVE_REALTIME_REGION": rt_region_value,
+                    "SUPERDIVE_REALTIME_API_KEY": rt_key_value,
+                }
+            else:
+                updates = {"SUPERDIVE_PLANNER": "mock"}
+            try:
+                update_dotenv(self.env_path, updates)
+            except OSError as exc:
+                messagebox.showerror("保存失败", "无法写入 .env：%s" % exc, parent=dlg)
+                return
+            os.environ.update(updates)
             self.planner_mode.set(selected)
             self._refresh_model_status()
             dlg.destroy()
@@ -592,11 +676,31 @@ class SuperdiveApp:
                   activeforeground="#FFFFFF", relief="flat", bd=0, padx=26, pady=8, cursor="hand2",
                   font=self._f(13, "bold")).pack(side="right", padx=(0, 10))
         dlg.bind("<Escape>", lambda _e: dlg.destroy())
+        for radio in body.winfo_children():
+            if isinstance(radio, tk.Radiobutton):
+                radio.configure(command=apply_mode)
+        apply_mode()
 
     # ------------------------------------------------------------------ runs
     def _make_planner(self, parent: tk.Misc | None = None) -> Any | None:
         if self.planner_mode.get() == "mock":
             return MockPlanner()
+        if self.planner_mode.get() == "qwen_realtime":
+            api_key = os.environ.get("SUPERDIVE_REALTIME_API_KEY", "").strip()
+            workspace = os.environ.get("SUPERDIVE_REALTIME_WORKSPACE", "").strip()
+            if not api_key:
+                if messagebox.askyesno("还没有配置千问实时模型",
+                                       "千问实时模式需要百炼 API Key。\n要打开「模型设置」填写吗？",
+                                       parent=parent or self.root):
+                    self.show_main_window()
+                    self.open_settings()
+                return None
+            return QwenRealtimePlanner(
+                api_key=api_key,
+                workspace=workspace,
+                model=os.environ.get("SUPERDIVE_REALTIME_MODEL", DEFAULT_REALTIME_MODEL).strip() or DEFAULT_REALTIME_MODEL,
+                region=os.environ.get("SUPERDIVE_REALTIME_REGION", DEFAULT_REALTIME_REGION).strip() or DEFAULT_REALTIME_REGION,
+            )
         api_key = os.environ.get("SUPERDIVE_API_KEY", "").strip()
         model = os.environ.get("SUPERDIVE_MODEL", "").strip()
         base = os.environ.get("SUPERDIVE_BASE_URL", "https://api.openai.com/v1").strip() or "https://api.openai.com/v1"
@@ -720,6 +824,13 @@ class SuperdiveApp:
             self._q.put(("result", result))
         except Exception as exc:  # surface in the UI; never crash the worker thread silently
             self._q.put(("error", exc))
+        finally:
+            close = getattr(planner, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:
+                    pass
 
     def stop_session(self) -> None:
         if self.session_active and self.stop_event is not None:
@@ -1200,6 +1311,9 @@ class TopBar:
         if planner_name is None:
             if self.app.planner_mode.get() == "mock":
                 return "mock"
+            if self.app.planner_mode.get() == "qwen_realtime":
+                model = os.environ.get("SUPERDIVE_REALTIME_MODEL", DEFAULT_REALTIME_MODEL).strip()
+                return _shorten(model or "未配置", 22)
             model = os.environ.get("SUPERDIVE_MODEL", "").strip()
             return _shorten(model or "未配置", 22)
         if planner_name == "mock":

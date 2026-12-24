@@ -1,0 +1,525 @@
+"""Qwen-Omni-Realtime planner (text in, desktop images in, tool calls out).
+
+This is an alternative to the per-step Chat Completions planner.  It keeps one
+WebSocket session open for the whole task.  The model receives the user's text
+task, JPEG frames of the desktop and tool results, and responds by calling the
+``computer_action`` function (or, failing that, returns text which we reject
+with a clear error).
+
+The microphone is not used.  Qwen's WebSocket protocol requires an
+``input_audio_buffer.append`` before every image, so a 100 ms block of digital
+silence is sent before each frame as protocol scaffolding.
+"""
+
+from __future__ import annotations
+
+import base64
+import copy
+import io
+import json
+import time
+from typing import Any, Callable, Iterator
+
+from .capture import Frame
+from .planner import SYSTEM_PROMPT, PlannerError, parse_plan
+
+
+DEFAULT_REALTIME_MODEL = "qwen3.8-omni-flash-realtime"
+DEFAULT_REALTIME_REGION = "cn-beijing"
+TOOL_NAME = "computer_action"
+_MAX_IMAGE_B64_BYTES = 256 * 1024
+_MAX_IMAGE_RAW_BYTES = 190 * 1000
+# 100 ms of 16 kHz mono 16-bit PCM zeroes.  No microphone input is captured.
+_SILENT_AUDIO_B64 = base64.b64encode(b"\x00\x00" * 1600).decode("ascii")
+
+
+REALTIME_INSTRUCTIONS = SYSTEM_PROMPT.replace(
+    "Reply with ONE JSON object only. No markdown fences, no commentary.",
+    "In this realtime session you must respond ONLY by calling the computer_action "
+    "tool exactly once per turn. Put the fields of the ONE JSON action object into "
+    "the tool arguments. Do not answer with prose or a bare JSON text reply.",
+) + """
+
+Realtime tool mode:
+- You are connected to a live desktop session. Each turn gives you the latest screenshot as an image.
+- Call `computer_action` exactly once with one action; never return multiple tool calls in a turn.
+- Never answer with plain text or markdown. If the task is finished, call the tool with action "done".
+- COORDINATE CONVENTION FOR THIS REALTIME SESSION (overrides the pixel examples above):
+  x and y are NOT screenshot pixels. Output normalized numbers in the range 0..1000:
+  x=0 is the left edge, x=1000 the right edge; y=0 the top edge, y=1000 the bottom edge.
+  This applies to x, y, from_x, from_y, to_x and to_y. Superdive converts them to screen coordinates.
+- After typing into an app or clicking a send/submit button, the effect may not appear in the
+  screenshot on the same turn. If you have not yet seen the message/conversation change, call
+  wait (0.5-1s) and verify on the next screenshot instead of immediately claiming done.
+"""
+
+
+def _property(type_: str, description: str, **extra: Any) -> dict[str, Any]:
+    value: dict[str, Any] = {"type": type_, "description": description}
+    value.update(extra)
+    return value
+
+
+_ACTION_PROPERTIES = {
+    "thought": _property("string", "Short reason for this action, under 12 words."),
+    "action": _property(
+        "string",
+        "The next desktop action.",
+        enum=["click", "double_click", "move", "type", "key", "launch", "scroll", "drag", "wait", "done"],
+    ),
+    "x": _property("number", "Normalized x in 0..1000 for click/double_click/move/scroll (0=left edge, 1000=right edge)."),
+    "y": _property("number", "Normalized y in 0..1000 for click/double_click/move/scroll (0=top edge, 1000=bottom edge)."),
+    "text": _property("string", "Text to type, for action type."),
+    "keys": _property("array", "Key names for action key, e.g. ['enter'] or ['ctrl','a'].",
+                      items={"type": "string"}),
+    "app": _property("string", "Short installed application name, for action launch."),
+    "amount": _property("number", "Wheel notches for scroll (negative scrolls down)."),
+    "from_x": _property("number", "Drag start x, normalized 0..1000."),
+    "from_y": _property("number", "Drag start y, normalized 0..1000."),
+    "to_x": _property("number", "Drag end x, normalized 0..1000."),
+    "to_y": _property("number", "Drag end y, normalized 0..1000."),
+    "seconds": _property("number", "Wait duration in seconds (0..10)."),
+    "summary": _property("string", "Short summary, for action done."),
+}
+
+
+TOOL_DEF = {
+    "type": "function",
+    "function": {
+        "name": TOOL_NAME,
+        "description": (
+            "Execute exactly one next desktop action: click, type, key, launch, scroll, drag, "
+            "wait, move or done. Read the latest screenshot and supply x/y coordinates normalized to 0..1000."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": copy.deepcopy(_ACTION_PROPERTIES),
+            "required": ["action"],
+        },
+    },
+}
+
+
+def _prepare_realtime_image(frame: Frame) -> tuple[str, int, int]:
+    """Re-encode a frame as a small JPEG and return (base64, sent_width, sent_height).
+
+    Qwen-Omni-Realtime accepts JPEG, recommends 480p/720p, caps at 1080p and
+    limits one base64 image to 256 KB.  The 1920-wide frames used by the Chat
+    planner can exceed that, so the realtime path shrinks them independently.
+    Coordinates returned by the model refer to this smaller image, so callers
+    must scale them back to the original frame before executing.
+    """
+
+    try:
+        from PIL import Image
+
+        image = Image.open(io.BytesIO(frame.jpeg)).convert("RGB")
+    except Exception as exc:
+        raise PlannerError("实时模型截图无法解码：%s" % exc) from exc
+    for max_width in (1280, 1024, 800, 640, 480):
+        candidate = image
+        if image.width > max_width:
+            height = max(1, round(image.height * max_width / float(image.width)))
+            candidate = image.resize((max_width, height), Image.Resampling.LANCZOS)
+        for quality in (66, 58, 50, 42, 34):
+            buffer = io.BytesIO()
+            candidate.save(buffer, format="JPEG", quality=quality, optimize=True)
+            raw = buffer.getvalue()
+            encoded = base64.b64encode(raw)
+            if len(raw) <= _MAX_IMAGE_RAW_BYTES and len(encoded) <= _MAX_IMAGE_B64_BYTES:
+                return encoded.decode("ascii"), candidate.width, candidate.height
+    raise PlannerError("实时模型截图压缩后仍超过 256KB 限制，请降低分辨率或增加压缩")
+
+
+def _encode_screenshot(frame: Frame) -> str:
+    """Return only the base64 image (helper for tests/diagnostics)."""
+
+    return _prepare_realtime_image(frame)[0]
+
+
+def _normalized_coords_to_frame(payload: dict[str, Any], frame: Frame) -> dict[str, Any]:
+    """Convert Qwen3.8's 0..1000 normalized tool coordinates to original frame pixels.
+
+    Live probes (2026-12-24) showed the model returns 0..1000 normalized
+    coordinates even when the prompt asks for screenshot pixels.  For example,
+    547,778 on a 1920x1200 frame maps to 1050,934 (the Doubao input box).
+    """
+
+    out = dict(payload)
+    for key, axis in (
+        ("x", frame.width), ("y", frame.height), ("from_x", frame.width), ("from_y", frame.height),
+        ("to_x", frame.width), ("to_y", frame.height),
+    ):
+        value = out.get(key)
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            value = float(value)
+            if value < 0 or value > 1000:
+                raise PlannerError("实时模型坐标 %s=%s 超出 0–1000 归一化范围" % (key, value))
+            out[key] = round(value / 1000.0 * axis, 2)
+    return out
+
+
+def _brief_action(action: Any) -> str:
+    if not isinstance(action, dict):
+        return str(action)[:160]
+    parts: list[str] = []
+    for key in ("action", "app", "x", "y", "text", "keys", "amount", "seconds", "from_x", "from_y", "to_x", "to_y"):
+        if key in action and action[key] not in (None, "", []):
+            parts.append("%s=%s" % (key, json.dumps(action[key], ensure_ascii=False)))
+    return " ".join(parts)[:320]
+
+
+def _history_summary(history: list[dict[str, Any]], limit: int = 6) -> str:
+    recent = history[-limit:]
+    offset = len(history) - len(recent)
+    lines = []
+    for index, item in enumerate(recent, start=offset + 1):
+        result = str(item.get("result") or item.get("error") or "")[:240]
+        lines.append("%d. %s -> %s" % (index, _brief_action(item.get("action")), result))
+    return "\n".join(lines)
+
+
+class QwenRealtimePlanner:
+    """One persistent Qwen-Omni-Realtime WebSocket session per task."""
+
+    def __init__(
+        self,
+        *,
+        api_key: str,
+        workspace: str = "",
+        model: str = DEFAULT_REALTIME_MODEL,
+        region: str = DEFAULT_REALTIME_REGION,
+        ws_url: str | None = None,
+        timeout: float = 60.0,
+        max_turns_per_session: int = 8,
+        session_factory: Callable[[], Any] | None = None,
+    ) -> None:
+        if not api_key:
+            raise PlannerError("Qwen 实时模型需要百炼 API Key")
+        if not model.strip():
+            raise PlannerError("Qwen 实时模型名不能为空")
+        self.api_key = api_key.strip()
+        # Workspace is recommended but optional: without it the DashScope SDK
+        # falls back to the legacy shared gateway (dashscope.aliyuncs.com).
+        self.workspace = workspace.strip() or None
+        self.model = model.strip()
+        self.region = region.strip() or DEFAULT_REALTIME_REGION
+        self.ws_url = ws_url
+        self.timeout = timeout
+        # Verified live (2026-12-24): the ninth response.create on one session
+        # fails with "Turn queue overflow: capacity=8". Rotate before that.
+        self.max_turns_per_session = max(1, int(max_turns_per_session))
+        self.name = "qwen-realtime:%s" % self.model
+        self.last_timing: dict[str, Any] = {}
+        self.last_text = ""
+        self.last_usage = None
+        self.last_error: str | None = None
+        self._session_factory = session_factory or self._create_sdk_session
+        self._session: Any = None
+        self._events: Iterator[dict[str, Any]] | None = None
+        self._pending_call_id: str | None = None
+        self._pending_text_reply = False
+        self._first_turn = True
+        self._turns_in_session = 0
+
+    # ------------------------------------------------------------------ setup
+    def _create_sdk_session(self) -> Any:
+        try:
+            import dashscope
+        except Exception as exc:
+            raise PlannerError(
+                "缺少 dashscope 依赖；请在项目虚拟环境运行 pip install dashscope（>=2.1.7）"
+            ) from exc
+        try:
+            client_kwargs: dict[str, Any] = {
+                "api_key": self.api_key,
+                "region": self.region,
+                "timeout": self.timeout,
+            }
+            if self.workspace:
+                client_kwargs["workspace"] = self.workspace
+            client = dashscope.Client(**client_kwargs)
+            return client.audio.realtime.connect(model=self.model, ws_url=self.ws_url, timeout=self.timeout)
+        except Exception as exc:
+            raise PlannerError("无法创建 Qwen 实时会话：%s" % exc) from exc
+
+    def _ensure_started(self) -> None:
+        if self._session is not None:
+            return
+        session: Any = None
+        try:
+            session = self._session_factory()
+            if hasattr(session, "connect"):
+                session.connect()
+            self._session = session
+            self._events = iter(session.events()) if hasattr(session, "events") else None
+            self._turns_in_session = 0
+            session.update_session(
+                output_modalities=["text"],
+                enable_turn_detection=False,
+                enable_input_audio_transcription=False,
+                instructions=REALTIME_INSTRUCTIONS,
+                tools=[copy.deepcopy(TOOL_DEF)],
+                enable_search=False,
+            )
+            self._wait_session_updated()
+        except Exception:
+            self._session = None
+            self._events = None
+            if session is not None:
+                try:
+                    session.close()
+                except Exception:
+                    pass
+            raise
+
+    def _close_session(self) -> None:
+        """Drop the current session; the next plan() opens a fresh one with context."""
+
+        session, self._session = self._session, None
+        self._events = None
+        self._pending_call_id = None
+        self._pending_text_reply = False
+        self._first_turn = True
+        self._turns_in_session = 0
+        if session is not None:
+            try:
+                session.close()
+            except Exception:
+                pass
+
+    # ------------------------------------------------------------------ events
+    def _next_event(self) -> dict[str, Any]:
+        if self._events is None:
+            raise PlannerError("Qwen 实时会话没有事件流（会话未连接或已关闭）")
+        try:
+            event = next(self._events)
+        except StopIteration as exc:
+            raise PlannerError("Qwen 实时会话已结束，但没有返回可用动作") from exc
+        except Exception as exc:
+            raise PlannerError("读取 Qwen 实时会话失败：%s: %s" % (type(exc).__name__, exc)) from exc
+        if not isinstance(event, dict):
+            raise PlannerError("Qwen 实时会话返回了非法事件：%r" % (event,))
+        return event
+
+    def _wait_session_updated(self) -> None:
+        deadline = time.monotonic() + min(15.0, self.timeout)
+        while True:
+            event = self._next_event()
+            kind = event.get("type")
+            if kind == "error":
+                self._raise_event_error(event)
+            if kind == "session.updated":
+                return
+            if kind in ("session.finished", "session.closed"):
+                raise PlannerError("Qwen 实时会话在初始化时被关闭")
+            if time.monotonic() > deadline:
+                raise PlannerError("Qwen 实时会话初始化超时（等待 session.updated）")
+
+    @staticmethod
+    def _raise_event_error(event: dict[str, Any]) -> None:
+        err = event.get("error")
+        if isinstance(err, dict):
+            code = err.get("code") or err.get("type") or ""
+            message = err.get("message") or err.get("msg") or json.dumps(err, ensure_ascii=False)
+        else:
+            code = ""
+            message = str(err or event.get("message") or event)
+        prefix = ("Qwen 实时错误 %s：" % code) if code else "Qwen 实时错误："
+        raise PlannerError(prefix + str(message)[:600])
+
+    # ------------------------------------------------------------------ planning
+    def plan(
+        self,
+        task: str,
+        frame: Frame,
+        history: list[dict[str, Any]],
+        *,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        started = time.monotonic()
+        self.last_text = ""
+        self.last_usage = None
+        self.last_error = None
+        self.last_timing = {"mode": "realtime"}
+        try:
+            if self._session is not None and self._turns_in_session >= self.max_turns_per_session:
+                # The service has a hard limit of 8 turns per WebSocket session.
+                # Start a fresh session and carry a compact action history in the
+                # new user message, rather than letting the ninth turn overflow.
+                self._close_session()
+            self._ensure_started()
+            session = self._session
+            if session is None:
+                raise PlannerError("Qwen 实时会话未连接")
+
+            # Send the previous step's actual result back to the same session as
+            # the function_call_output item.  The loop has already executed it.
+            if self._pending_call_id is not None:
+                last = history[-1] if history else {}
+                output = str(last.get("result") or last.get("error") or "ok")
+                session.create_item({
+                    "type": "function_call_output",
+                    "call_id": self._pending_call_id,
+                    "output": output[:4000],
+                })
+                self._pending_call_id = None
+            elif self._pending_text_reply:
+                # The previous turn answered with a bare JSON action instead of a
+                # function call, so there is no call_id to answer. Carry its
+                # result as a short user message in the same session instead.
+                last = history[-1] if history else {}
+                output = str(last.get("result") or last.get("error") or "ok")
+                session.create_item({
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": (
+                        "Result of your previous action: %s\n"
+                        "Continue with the next step from the latest screenshot." % output[:2000]
+                    )}],
+                })
+                self._pending_text_reply = False
+
+            if self._first_turn:
+                task_text = task
+                if history:
+                    task_text += (
+                        "\n\n[This is a fresh realtime connection after rotating from the previous one. "
+                        "Recent executed steps from the same task:]\n"
+                        + _history_summary(history)
+                        + "\nContinue the original task from the latest screenshot. Do not repeat steps that already succeeded."
+                    )
+                session.create_item({
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": task_text}],
+                })
+                self._first_turn = False
+
+            # Protocol requirement (verified against the live service on
+            # 2026-12-24): every image append needs an audio append before it,
+            # not just the first image of the session.  This is digital
+            # silence, not microphone capture.
+            image_b64, sent_width, sent_height = _prepare_realtime_image(frame)
+            session.append_audio(_SILENT_AUDIO_B64)
+            session.append_video(image_b64)
+            session.commit()
+            session.create_response()
+            self._turns_in_session += 1
+
+            ttfb: float | None = None
+            calls: list[tuple[str | None, str | None, dict[str, Any]]] = []
+            text_parts: list[str] = []
+            while True:
+                event = self._next_event()
+                kind = str(event.get("type") or "")
+                now = time.monotonic()
+                if ttfb is None and kind not in ("session.created", "session.updated"):
+                    ttfb = now - started
+                if kind == "error":
+                    self._raise_event_error(event)
+                if kind in ("response.text.delta", "response.text.text"):
+                    delta = event.get("delta") or event.get("text") or ""
+                    if isinstance(delta, str):
+                        text_parts.append(delta)
+                elif kind == "response.text.done":
+                    text = event.get("text")
+                    if isinstance(text, str) and not text_parts:
+                        text_parts.append(text)
+                elif kind == "response.function_call_arguments.done":
+                    name = event.get("name")
+                    if name == TOOL_NAME:
+                        calls.append((event.get("call_id"), event.get("arguments"), event))
+                elif kind == "response.done":
+                    response = event.get("response") or {}
+                    if isinstance(response, dict):
+                        self._collect_response_parts(response, calls, text_parts)
+                    break
+                elif kind in ("session.finished", "session.closed"):
+                    raise PlannerError("Qwen 实时会话在等待回复时结束")
+
+            self.last_text = "".join(text_parts)
+            self.last_timing = {
+                "mode": "realtime",
+                "ttfb_seconds": round(ttfb, 3) if ttfb is not None else None,
+                "total_seconds": round(time.monotonic() - started, 3),
+                "image_width": sent_width,
+                "image_height": sent_height,
+            }
+            if not calls:
+                # Qwen3.8 occasionally answers with a bare JSON action instead
+                # of a function call (observed after a session rotation).
+                # Accept only a parseable action object; still reject prose.
+                payload = None
+                if self.last_text.strip():
+                    try:
+                        parsed = parse_plan(self.last_text)
+                    except PlannerError:
+                        parsed = None
+                    if isinstance(parsed, dict) and parsed.get("action"):
+                        payload = _normalized_coords_to_frame(parsed, frame)
+                if payload is None:
+                    if self.last_text:
+                        raise PlannerError(
+                            "实时模型没有调用 %s 工具，而是返回了文本：%r" % (TOOL_NAME, self.last_text[:260])
+                        )
+                    raise PlannerError("实时模型回复结束，但既没有工具调用也没有文本")
+                self._pending_text_reply = True
+                payload.setdefault("thought", "")
+                return payload
+            if len(calls) > 1:
+                raise PlannerError("实时模型一次返回了 %d 个动作；一次只能执行一个动作" % len(calls))
+            call_id, arguments, _source = calls[0]
+            if not call_id:
+                raise PlannerError("实时模型工具调用缺少 call_id")
+            try:
+                payload = json.loads(arguments or "{}")
+            except (TypeError, ValueError) as exc:
+                raise PlannerError("实时模型工具参数不是合法 JSON：%s" % str(arguments)[:260]) from exc
+            if not isinstance(payload, dict):
+                raise PlannerError("实时模型工具参数必须是 JSON object")
+            payload = _normalized_coords_to_frame(payload, frame)
+            self._pending_call_id = str(call_id)
+            payload.setdefault("thought", "")
+            return payload
+        except Exception as exc:
+            self.last_error = str(exc)
+            raise
+
+    @staticmethod
+    def _collect_response_parts(
+        response: dict[str, Any],
+        calls: list[tuple[str | None, str | None, dict[str, Any]]],
+        text_parts: list[str],
+    ) -> None:
+        """Fallback for providers that only put the tool call in response.output."""
+
+        output = response.get("output")
+        if not isinstance(output, list):
+            return
+        existing = {call[0] for call in calls if call[0]}
+        for item in output:
+            if not isinstance(item, dict):
+                continue
+            kind = item.get("type")
+            if kind in ("function_call", "tool_call") and item.get("name") == TOOL_NAME:
+                call_id = item.get("call_id") or item.get("id")
+                if call_id and str(call_id) not in existing:
+                    calls.append((str(call_id), item.get("arguments"), item))
+                    existing.add(str(call_id))
+            elif kind == "message":
+                if text_parts:
+                    continue
+                content = item.get("content")
+                if isinstance(content, list):
+                    for part in content:
+                        if isinstance(part, dict) and part.get("type") in ("output_text", "text"):
+                            text = part.get("text")
+                            if isinstance(text, str):
+                                text_parts.append(text)
+        text = response.get("output_text")
+        if isinstance(text, str) and text and not text_parts:
+            text_parts.append(text)
+
+    def close(self) -> None:
+        self._close_session()
