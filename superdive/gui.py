@@ -114,11 +114,6 @@ class SuperdiveApp:
         self.voice_output_enabled = tk.BooleanVar(value=env_flag("SUPERDIVE_VOICE_OUTPUT"))
         self.run_button_text = tk.StringVar(value="开始预览（只看不动）")
         self.model_title = tk.StringVar(value="")
-        self.model_sub = tk.StringVar(value="")
-        self.footer_text = tk.StringVar(
-            value="连按两次 Esc 急停  ·  最多 %d 步 / %.0f 分钟  ·  日志在 runs/  ·  先预览再执行"
-            % (MAX_STEPS, MAX_SECONDS / 60)
-        )
         self._q: queue.Queue = queue.Queue()
         self.session_active = False
         self._starting_session = False
@@ -217,31 +212,18 @@ class SuperdiveApp:
 
         content = tk.Frame(self.root, bg=BG)
         content.grid(row=0, column=0, sticky="nsew", padx=(46, 46), pady=(26, 16))
-        brand_row = tk.Frame(content, bg=BG)
-        brand_row.pack(fill="x")
-        tk.Label(brand_row, text="●  SUPERDIVE", bg=BG, fg=PRIMARY, font=self._f(13, "bold"),
-                 anchor="w").pack(side="left")
-        tk.Label(brand_row, text="DESKTOP AGENT", bg=BG, fg="#64748B", font=self._f(11, "bold"),
-                 anchor="w").pack(side="left", padx=(10, 0))
-
         tk.Label(content, text="今天想让它替你做什么？", bg=BG, fg=TEXT, font=self._f(30, "bold"),
-                 anchor="w").pack(fill="x", pady=(8, 0))
-        tk.Label(content, text="告诉 Superdive 你的任务。授权后会直接动手；想先看建议，可勾选「只预览，不操作」。",
-                 bg=BG, fg=MUTED, font=self._f(15), anchor="w").pack(fill="x", pady=(5, 0))
+                 anchor="w").pack(fill="x")
 
         # Model status card.
         model_card = tk.Frame(content, bg=CARD, highlightbackground=LINE, highlightthickness=1)
         model_card.pack(fill="x", pady=(18, 14))
         inner = tk.Frame(model_card, bg=CARD)
-        inner.pack(fill="x", padx=22, pady=16)
+        inner.pack(fill="x", padx=22, pady=12)
         self.model_dot = tk.Canvas(inner, width=18, height=18, bg=CARD, highlightthickness=0)
         self.model_dot.pack(side="left", padx=(0, 12))
-        labels = tk.Frame(inner, bg=CARD)
-        labels.pack(side="left", fill="x", expand=True)
-        tk.Label(labels, textvariable=self.model_title, bg=CARD, fg=TEXT, font=self._f(19, "bold"),
-                 anchor="w").pack(fill="x")
-        tk.Label(labels, textvariable=self.model_sub, bg=CARD, fg=MUTED, font=self._f(14),
-                 anchor="w", justify="left", wraplength=700).pack(fill="x", pady=(3, 0))
+        tk.Label(inner, textvariable=self.model_title, bg=CARD, fg=TEXT, font=self._f(19, "bold"),
+                 anchor="w").pack(side="left", fill="x", expand=True)
         self.settings_button = tk.Button(inner, text="模型设置", command=self.open_settings, bg="#EEF2FF",
                                          fg=PRIMARY_DARK, activebackground="#E0E7FF", activeforeground=PRIMARY_DARK,
                                          relief="flat", bd=0, padx=18, pady=9, cursor="hand2",
@@ -271,27 +253,22 @@ class SuperdiveApp:
         # Preview / live toggle card.
         mode_card = tk.Frame(content, bg=CARD, highlightbackground=LINE, highlightthickness=1)
         mode_card.pack(fill="x", pady=(14, 0))
-        self.mode_check = tk.Checkbutton(mode_card, text="只预览，不操作", variable=self.preview_only,
+        mode_row = tk.Frame(mode_card, bg=CARD)
+        mode_row.pack(fill="x", padx=18, pady=11)
+        self.mode_check = tk.Checkbutton(mode_row, text="只预览，不操作", variable=self.preview_only,
                                          command=self._on_mode_toggle, bg=CARD, fg=TEXT, activebackground=CARD,
                                          activeforeground=TEXT, selectcolor=CARD, highlightthickness=0, bd=0,
                                          font=self._f(18, "bold"), anchor="w", cursor="hand2")
-        self.mode_check.pack(anchor="w", padx=18, pady=(12, 0))
-        self.mode_desc = tk.Label(mode_card, bg=CARD, fg=MUTED, font=self._f(14), justify="left", anchor="w",
-                                  wraplength=840)
-        self.mode_desc.pack(fill="x", padx=20, pady=(4, 10))
-        voice_row = tk.Frame(mode_card, bg=CARD)
-        voice_row.pack(fill="x", padx=18, pady=(0, 12))
+        self.mode_check.pack(side="left", padx=(0, 24))
         for text, variable in (
             ("语音输入", self.voice_input_enabled),
             ("语音播报结果", self.voice_output_enabled),
         ):
             tk.Checkbutton(
-                voice_row, text=text, variable=variable, command=self._on_voice_toggle, bg=CARD, fg=TEXT,
+                mode_row, text=text, variable=variable, command=self._on_voice_toggle, bg=CARD, fg=TEXT,
                 activebackground=CARD, activeforeground=TEXT, selectcolor=CARD, highlightthickness=0, bd=0,
                 font=self._f(15, "bold"), anchor="w", cursor="hand2",
             ).pack(side="left", padx=(0, 18))
-        tk.Label(voice_row, text="默认关闭；语音只在你点击时录，转成文字确认后再开始", bg=CARD, fg=MUTED,
-                 font=self._f(14), anchor="w").pack(side="left")
 
         # Primary action button.
         self.run_button = tk.Button(content, textvariable=self.run_button_text, command=self.on_run, bg=PRIMARY,
@@ -318,10 +295,6 @@ class SuperdiveApp:
                                 highlightthickness=0, font=self._f(15), padx=18, pady=12, spacing1=3, spacing3=3)
         self.log_text.pack(fill="both", expand=True)
         self.log_text.configure(state="disabled")
-        self._append_output("就绪。输入任务后按回车或点「开始执行」。\n")
-
-        tk.Label(content, textvariable=self.footer_text, bg=BG, fg=MUTED, font=self._f(13), anchor="w").pack(
-            fill="x", pady=(10, 0))
 
     # ------------------------------------------------------------- task text
     def _put_placeholder(self) -> None:
@@ -529,33 +502,23 @@ class SuperdiveApp:
         if self.planner_mode.get() == "mock":
             self.model_dot.create_oval(2, 2, 12, 12, fill=PURPLE, outline="")
             self.model_title.set("离线演示模型（mock）")
-            self.model_sub.set("不联网、不计费；点右侧「模型设置」可接真实的视觉模型")
         elif self.planner_mode.get() == "qwen_realtime":
             realtime = RealtimeConfig.from_env()
-            model, key, workspace, region = (
-                realtime.model, realtime.api_key, realtime.workspace, realtime.region,
-            )
-            if model and key:
+            if realtime.configured:
                 self.model_dot.create_oval(2, 2, 12, 12, fill=GREEN, outline="")
-                self.model_title.set("%s  ✓ 已配置" % model)
-                self.model_sub.set("千问实时 WebSocket · 业务空间 %s · %s · 屏幕帧/工具调用 · 语音可选" % (
-                    workspace or "未填（共享网关）", region))
+                self.model_title.set("%s  ✓ 已配置" % realtime.model)
             else:
                 self.model_dot.create_oval(2, 2, 12, 12, fill=AMBER, outline="")
                 self.model_title.set("千问实时模型尚未配置")
-                self.model_sub.set("点「模型设置」→ 千问实时音视频，填写百炼 API Key、业务空间 ID 和地域")
         else:
             model = os.environ.get("SUPERDIVE_MODEL", "").strip()
             key = os.environ.get("SUPERDIVE_API_KEY", "").strip()
-            base = os.environ.get("SUPERDIVE_BASE_URL", "").strip()
             if model and key:
                 self.model_dot.create_oval(2, 2, 12, 12, fill=GREEN, outline="")
                 self.model_title.set("%s  ✓ 已配置" % model)
-                self.model_sub.set("OpenAI 兼容视觉模型 · %s" % (base or "https://api.openai.com/v1"))
             else:
                 self.model_dot.create_oval(2, 2, 12, 12, fill=AMBER, outline="")
                 self.model_title.set("真实模型尚未配置")
-                self.model_sub.set("点「模型设置」填写 Base URL、模型名和 API Key，或切回离线演示")
         if self.topbar is not None:
             self.topbar.refresh_mode()
 
@@ -563,12 +526,10 @@ class SuperdiveApp:
         preview = self.preview_only.get()
         if preview:
             self.run_button_text.set("开始预览（只看不动）")
-            self.mode_desc.config(text="已勾选：只让模型给出下一步建议，不会移动鼠标或敲键盘。推荐第一次先用这个。")
             if not self.session_active:
                 self.run_button.configure(bg=PRIMARY, activebackground=PRIMARY_DARK)
         else:
             self.run_button_text.set("开始执行")
-            self.mode_desc.config(text="未勾选：一次性授权后，Superdive 会直接看屏并操作鼠标键盘。运行中连按两次 Esc 急停；可在「⋯」菜单重置授权。")
             if not self.session_active:
                 self.run_button.configure(bg=RED, activebackground="#B91C1C")
         if self.topbar is not None:
