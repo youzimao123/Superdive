@@ -2,7 +2,7 @@
 
 目标：在 Windows 上独立运行的 **OpenAI Skydive 高保真复刻**——顶部常驻输入条、边看边做、随时打断改向、屏幕教学层；自有品牌与实现，不使用官方闭源服务或资源。
 
-当前状态：**v0.2.3：M1 外壳；M2 流式/计时/延迟诊断；已支持 DeepSeek `deepseek-flash`（自动关闭思考模式避免空/截断 JSON），并修复顶部输入框占位符 bug。**
+当前状态：**v0.2.4：M1 外壳；M2 流式/计时/延迟诊断；DeepSeek 思考模式兼容；动作后 UI 稳定窗 + launch 强制规则修复快速模型重复按 Win 循环。**
 
 ## 已完成
 
@@ -17,7 +17,7 @@
 - [x] 两次 Esc 急停、60 步 / 15 分钟 GUI 上限
 - [x] JSONL 步骤日志；截图默认不落盘，`--keep-frames` 可选保存
 - [x] mock 规划器 + 本地 mock HTTP 模型，离线验证全链路
-- [x] 23 个单元测试 + GUI 冒烟测试 + 真实输入自测
+- [x] 27 个单元测试 + GUI 冒烟测试 + 真实输入自测
 
 ### v0.2.0「M1 外壳」（2026-12-24）
 
@@ -54,6 +54,14 @@
 - [x] `SUPERDIVE_THINKING=default` 可恢复思考模式；`SUPERDIVE_THINKING=disabled` 可给第三方 DeepSeek 代理关闭思考
 - [x] 识别 `reasoning_content` 和 `finish_reason=length`：思考吃光额度时给出明确报错，不再只显示空流/半截 JSON
 - [x] DeepSeek 实测：关闭思考后流式 1.67s / 同步 1.02s（1920 宽，单次预览），agent 7 步总约 13 秒
+
+### v0.2.4 快速模型循环修复（2026-12-24）
+
+- [x] 动作执行后、取下一张模型截图前，强制等待约 0.45 秒的 UI 稳定窗（`ScreenSampler.latest(not_before=...)`）
+- [x] `run_task` 增加 `settle_seconds` 参数（默认 0.45；`wait` 仅额外 0.05、`move` 不等）
+- [x] prompt 硬规则：打开/启动应用第一步必须 `launch`；不要按 Win 找开始菜单图标；若用开始菜单则直接输入应用名，不点小搜索框
+- [x] DeepSeek `SUPERDIVE_THINKING=default` 时自动把 `max_tokens` 提至 2048，避免思考 token 截断 JSON
+- [x] 单元测试新增“下一帧必须晚于动作后稳定时间”的检查；共 27 个测试通过
 
 ## 下一步
 

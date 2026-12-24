@@ -35,6 +35,7 @@ def run_task(
     dry_run: bool = True,
     max_steps: int = 12,
     max_seconds: float = 120.0,
+    settle_seconds: float = 0.45,
     stop_event: threading.Event | None = None,
     on_step: Callable[[dict[str, Any]], None] | None = None,
 ) -> LoopResult:
@@ -47,6 +48,7 @@ def run_task(
     started = time.monotonic()
     stop_event = stop_event or threading.Event()
     history: list[dict[str, Any]] = []
+    next_frame_not_before: float | None = None
 
     def elapsed() -> float:
         return time.monotonic() - started
@@ -108,12 +110,16 @@ def run_task(
         if stop_event.is_set():
             return LoopResult("stopped", step - 1, "已急停", history, elapsed())
         if step > 1:
-            next_frame = sampler.latest(after_seq=frame.index, timeout=6.0)
+            next_frame = sampler.latest(after_seq=frame.index, timeout=6.0,
+                                        not_before=next_frame_not_before)
+            next_frame_not_before = None
             if next_frame is None:
                 if stop_event.is_set():
                     return LoopResult("stopped", step - 1, "已急停", history, elapsed())
                 return LoopResult("error", step - 1, "等待新画面超时", history, elapsed())
             frame = next_frame
+            if stop_event.is_set():
+                return LoopResult("stopped", step - 1, "已急停", history, elapsed())
         if elapsed() >= max_seconds:
             return LoopResult("timeout", step - 1, "超过最长运行时间 %.0fs" % max_seconds, history, elapsed())
 
@@ -171,5 +177,14 @@ def run_task(
             return LoopResult("stopped", step, "已急停", history, elapsed())
         if elapsed() >= max_seconds:
             return LoopResult("timeout", step, "超过最长运行时间 %.0fs" % max_seconds, history, elapsed())
+        # Give fast models a settled screenshot: a frame captured right after an action
+        # can still show a closing/opening menu, which makes the model toggle it back.
+        settle = max(0.0, float(settle_seconds))
+        if action["action"] == "wait":
+            settle = min(settle, 0.05)
+        elif action["action"] == "move":
+            settle = 0.0
+        if settle > 0:
+            next_frame_not_before = time.time() + settle
 
     return LoopResult("max_steps", max_steps, "达到最大步数 %d" % max_steps, history, elapsed())

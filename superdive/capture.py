@@ -160,14 +160,22 @@ class ScreenSampler:
                 delay = 0.0
             self._stop.wait(delay)
 
-    def latest(self, after_seq: int | None = None, timeout: float = 5.0) -> Frame | None:
-        """Return the newest frame (optionally waiting until its index is greater than after_seq)."""
+    def latest(self, after_seq: int | None = None, timeout: float = 5.0,
+               not_before: float | None = None) -> Frame | None:
+        """Return the newest frame.
+
+        Wait until the frame is newer than after_seq and (optionally) was captured at or
+        after not_before. The latter lets the loop skip frames taken while an animation
+        (Start menu, menu, page transition) is still in progress.
+        """
 
         deadline = time.monotonic() + max(0.0, float(timeout))
         with self._cond:
             while True:
                 frame = self._latest
-                if frame is not None and (after_seq is None or frame.index > after_seq):
+                if (frame is not None
+                        and (after_seq is None or frame.index > after_seq)
+                        and (not_before is None or frame.captured_at >= not_before)):
                     return frame
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:

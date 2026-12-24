@@ -57,6 +57,8 @@ Rules:
 7. Keep thought under 12 words and done summaries under 80 characters. Output valid JSON with no trailing commas.
 8. If an action did not produce the expected result, do not repeat the same click/shortcut more than once. Re-read the screenshot and try a different method.
 9. Use the shortest wait that lets the UI react (0.3-0.8s is usually enough); avoid 2s waits unless the app really needs it.
+10. After opening the Start menu or another popup, do not press Win or click it again immediately; Superdive automatically waits briefly for the UI to settle. Re-read the latest screenshot before deciding it is not open.
+CRITICAL: If the task asks to open, start, or launch an application (打开 / 启动 X), your FIRST action MUST be launch with the short app name, for example task "打开豆包" -> {"action":"launch","app":"豆包"} or task "打开WPS" -> {"action":"launch","app":"WPS Office"}. Never press Win, search the Start menu, or click taskbar/desktop icons to open an app when launch can do it. If you do use the Start menu, type the app name directly after opening it instead of clicking the small search box.
 """
 
 
@@ -167,6 +169,9 @@ class OpenAICompatiblePlanner:
             self.send_thinking_disabled = host == "api.deepseek.com" or host.endswith(".deepseek.com")
         else:
             self.send_thinking_disabled = False
+        if not self.send_thinking_disabled and (host == "api.deepseek.com" or host.endswith(".deepseek.com")):
+            # Thinking mode needs room for reasoning_content plus the final JSON action.
+            self.max_tokens = max(self.max_tokens, 2048)
         self._stream_fallback = False
         self._client_obj: httpx.Client | None = None
         self.name = f"openai-compatible:{model}"
