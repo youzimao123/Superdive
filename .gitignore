@@ -6,8 +6,10 @@ runs/
 .pytest_cache/
 build/
 build-ondir/
+build-gui/
 dist/
 dist-ondir/
+dist-gui/
 _internal/
 *.spec
 Superdive.exe

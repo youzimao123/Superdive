@@ -3,7 +3,7 @@
 > 一个 Windows 优先的开源「准实时桌面 computer-use 智能体」实验项目。
 > 目标：做出接近 OpenAI Skydive 体验的开源替代——持续看屏、随时接收指令、边看边操作。
 >
-> **当前状态：v0.1.0 MVP。** 已经跑通「后台连续截屏采样 → 视觉模型规划 → 本机输入执行」的完整回路；真正的实时音视频流、语音输入、全双工交互还没做（见 [路线图](docs/ROADMAP.md)）。
+> **当前状态：v0.1.0 MVP（含桌面窗口界面）。** 已经跑通「后台连续截屏采样 → 视觉模型规划 → 本机输入执行」的完整回路，并有一个参考 Open Skydive 的 Tkinter 窗口界面；真正的实时音视频流、语音输入、全双工交互还没做（见 [路线图](docs/ROADMAP.md)）。
 
 ## 现在能做什么
 
@@ -15,7 +15,8 @@
 - **急停**：live 时连按两次 **Esc** 立即停；也有 `--max-steps`、`--max-seconds` 上限。
 - **日志**：每一步的动作、结果、截图尺寸写进 `runs/<时间>/steps.jsonl`；截图默认不存盘，`--keep-frames` 才保存 JPEG。
 - **离线可测**：自带 `mock` 规划器和本地 mock HTTP 服务，不填 API Key 也能验证整条链路。
-- **可执行文件**：项目根目录已有 `Superdive.exe`（快速启动版，需要旁边的 `_internal` 文件夹），双击进入交互问答，也可以带命令行参数运行。
+- **桌面窗口界面**：`Superdive.exe` 是窗口程序（不是黑框）。左边品牌主视觉，右边有模型状态、任务输入框、「只预览，不操作」开关、大号启动按钮和运行记录；运行时主窗口收起为顶部深色悬浮条，带「停止 / Esc×2」按钮。
+- **模型设置弹窗**：点「模型设置」可以填 Base URL / 模型名 / API Key（保存到本机 `.env`），也可以切回离线 mock。
 
 ## 快速开始
 
@@ -23,28 +24,25 @@
 
 ### 直接运行 Superdive.exe
 
-项目根目录已经打包好 **`Superdive.exe`**（PyInstaller 目录模式，exe 约 18 MB，配套的 `_internal` 文件夹约 105 MB；**这两个东西要放在一起**，启动约 1 秒）：
+项目根目录已经打包好 **窗口版 `Superdive.exe`**（PyInstaller 目录模式，exe 约 18 MB，配套的 `_internal` 文件夹约 105 MB；**这两个东西要放在一起**，启动约 1–2 秒）：
 
-- **双击 `Superdive.exe`**：进入交互问答——输入任务，然后选择「只预览」或「真的执行（live）」。如果还没配模型，会询问是否先用离线 mock 试跑。
-- **在 PowerShell 里带参数运行**（和 `python -m superdive` 的参数完全一样）：
+- **双击 `Superdive.exe`**：打开窗口界面。在任务框写一句任务，默认勾选「只预览，不操作」，点「开始预览（只看不动）」查看模型给出的下一步；确认靠谱后取消勾选，点红色「允许操作并开始」，并在确认框里同意真实操作。首次使用没有 Key 时可以直接用已选中的「离线演示模型（mock）」。
+- 窗口里点「模型设置」可以填真实模型的 Base URL / 模型名 / API Key，也可以切回离线演示。
+- 运行中主窗口会收起，屏幕顶部出现悬浮条显示当前步数和动作，点「停止」或连按两次 Esc 急停；结束后主窗口恢复并显示运行记录。
 
-```powershell
-cd D:\Superdive
-.\Superdive.exe --capture-test
-.\Superdive.exe --planner mock --task "打开记事本输入 hello"
-.\Superdive.exe --planner mock --live --yes --task "离线演练"
-```
+重新打包窗口版：`.\build-gui-exe.cmd`（需要本机 PyInstaller，本机 `.venv` 已可用）。
 
-想要**只有一个 exe 文件**的版本，见 `dist\Superdive.exe`（约 59 MB，PyInstaller 单文件模式）。单文件版首次启动会先自解压到临时目录，大概要等 10 秒左右，黑窗时不要急着关。
-
-重新打包：`.\build-fast-exe.cmd` 重新生成项目根目录的快速启动版；`.\build-exe.cmd` 生成 `dist\Superdive.exe` 单文件版。两者都需要本机 PyInstaller，本机 `.venv` 已可用。
+> 命令行参数（`--task`、`--live`、`--capture-test` 等）属于下面的 CLI，不再由窗口版 `Superdive.exe` 解析；要用 CLI 请用 `run.cmd` 或 `.venv\Scripts\python.exe -m superdive`。
 
 ### 用 Python 直接运行（开发用）
 
 ```powershell
 cd D:\Superdive
 
-# 1) 验证截屏（会保存一张图到 runs\）
+# 窗口界面（开发态）
+.\.venv\Scripts\python.exe -m superdive.gui
+
+# 1) CLI：验证截屏（会保存一张图到 runs\）
 .\.venv\Scripts\python.exe -m superdive --capture-test
 
 # 2) 预览：离线 mock 规划器，只显示下一步建议，不执行
@@ -58,7 +56,8 @@ cd D:\Superdive
 
 ### 接真实视觉模型
 
-1. 复制 `.env.example` 为 `.env`，填好：
+1. 最简单：打开 `Superdive.exe`，点右上「模型设置」，选「OpenAI 兼容视觉模型」，填 Base URL / 模型名 / API Key 后保存。它会把值写入本项目的 `.env`。
+   也可以手动复制 `.env.example` 为 `.env`，填好：
 
 ```dotenv
 SUPERDIVE_BASE_URL=https://你的端点/v1
@@ -85,6 +84,8 @@ SUPERDIVE_API_KEY=你的APIKey
 > 目前的端到端验证用的是本地 mock 模型；真实模型接线已经实现但尚未在这台机器上用真实 Key 跑过。模型必须支持 OpenAI 风格的图片输入。
 
 ## 常用参数
+
+以下是 **CLI**（`run.cmd` / `.venv\Scripts\python.exe -m superdive`）的参数；窗口版直接在界面里操作。
 
 | 参数 | 说明 |
 |---|---|
@@ -131,13 +132,16 @@ SUPERDIVE_API_KEY=你的APIKey
 - `superdive/loop.py` — 预览 / live 主循环
 - `superdive/safety.py` — 快捷键拦截、Esc 急停
 - `superdive/cli.py` — 命令行
+- `superdive/gui.py` — Tkinter 窗口界面（主窗口、悬浮条、模型设置）
+- `build-gui-exe.cmd` — 打包窗口版 `Superdive.exe`（onedir，项目根目录）
 - `tools/mock_model_server.py` — 本地 mock 视觉模型（HTTP）
 - `tools/input_selftest.py` — 真实鼠标/键盘输入自测
+- `tools/gui_smoketest.py` — GUI 冒烟测试（预览、live mock、悬浮条、模型设置）
 - `tests/` — 单元测试
 
 ## 已验证 / 未验证
 
-**已验证（2026-12-23，本机）：**
+**已验证（2026-12-23 / 2026-12-24，本机）：**
 
 - 截屏：主屏 2560×1600 → 1280×800 JPEG（约 60 KB），鼠标位置读取正确。
 - 离线 mock 预览：显示一步计划但不执行。
@@ -145,6 +149,7 @@ SUPERDIVE_API_KEY=你的APIKey
 - HTTP 路径：本地 mock 模型收到两次带 `image_url` 的请求，模型回复被解析并执行到 `done`。
 - 真实输入自测：SendInput 点击自测窗口按钮成功；Unicode 输入 `hello Superdive 你好` 成功；`Ctrl+A` 全选后替换为 `hotkey works 快捷键正常` 成功。
 - 19 个单元测试全部通过。
+- GUI：主窗口正常渲染；`tools/gui_smoketest.py` 跑通离线 mock 预览、live（wait → done）、顶部悬浮条截图和模型设置弹窗；打包后的窗口版 `Superdive.exe` 启动并正常显示主窗口。
 
 **未验证 / 还没做：**
 
@@ -159,6 +164,7 @@ SUPERDIVE_API_KEY=你的APIKey
 cd D:\Superdive
 .\.venv\Scripts\python.exe -m unittest discover -s tests -v
 .\.venv\Scripts\python.exe tools\input_selftest.py
+.\.venv\Scripts\python.exe tools\gui_smoketest.py
 ```
 
 License：待项目作者决定。

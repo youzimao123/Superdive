@@ -28,3 +28,35 @@ def load_dotenv(path: str | Path) -> None:
             value = value[1:-1]
         if key and key not in os.environ:
             os.environ[key] = value
+
+
+def _env_quote(value: str) -> str:
+    text = str(value)
+    if text == "" or any(ch in text for ch in ' #"\n\r\t'):
+        return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
+    return text
+
+
+def update_dotenv(path: str | Path, values: dict[str, str]) -> None:
+    """Update or append KEY=VALUE lines in .env, preserving comments and other keys."""
+
+    file = Path(path)
+    lines = file.read_text(encoding="utf-8-sig").splitlines() if file.is_file() else []
+    seen: set[str] = set()
+    output: list[str] = []
+    for line in lines:
+        stripped = line.strip()
+        if stripped and not stripped.startswith("#") and "=" in stripped:
+            key = stripped.partition("=")[0].strip()
+            if key.startswith("export "):
+                key = key[len("export "):].strip()
+            if key in values:
+                output.append(f"{key}={_env_quote(values[key])}")
+                seen.add(key)
+                continue
+        output.append(line)
+    for key, value in values.items():
+        if key not in seen:
+            output.append(f"{key}={_env_quote(value)}")
+    file.parent.mkdir(parents=True, exist_ok=True)
+    file.write_text("\n".join(output).rstrip() + "\n", encoding="utf-8")
