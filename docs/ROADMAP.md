@@ -2,7 +2,7 @@
 
 目标：在 Windows 上独立运行的 **OpenAI Skydive 高保真复刻**——顶部常驻输入条、边看边做、随时打断改向、屏幕教学层；自有品牌与实现，不使用官方闭源服务或资源。
 
-当前状态：**v0.3.0：M1 外壳；M2 流式/计时/延迟诊断；动作后稳定窗 + launch 优先 + launch 置前；M3 实时适配第一版（千问 Omni Realtime WebSocket、文字指令、屏幕帧、`computer_action` 工具调用，无麦克风）。已用真实百炼 Key 实测：`打开豆包发你好` 5 步 12.4s 完成；修复了归一化坐标换算、每步静音前置、8 轮会话上限轮换、裸 JSON 回退。**
+当前状态：**v0.3.1：M1 外壳；M2 流式/计时/延迟诊断；动作后稳定窗 + launch 优先 + launch 置前；M3 实时适配第一版（千问 Omni Realtime WebSocket、文字指令、屏幕帧、`computer_action` 工具调用，无麦克风）。已用真实百炼 Key 实测：`打开豆包发你好` 5 步 12.4s 完成；修复了归一化坐标换算、每步静音前置、8 轮会话上限轮换、裸 JSON 回退，以及 v0.3.1 的漏 `"y"` 坐标简写修复。**
 
 ## 已完成
 
@@ -88,8 +88,9 @@
 - [x] 同一 WebSocket 会话内用 `function_call_output` 回传上一步真实结果，再发新帧、提交、请求下一步；`close()` 在 worker 结束时收尾
 - [x] 8 轮会话上限处理：真机第 9 轮必现 `Turn queue overflow: capacity=8`，改为每 8 轮主动换新会话，把原任务和最近 6 步执行摘要作为新会话首条用户消息（真机 11 轮 wait→done 通过）
 - [x] GUI 第三模式「千问实时音视频（Qwen Realtime，WebSocket）」+ 独立百炼 Key/业务空间/地域/模型字段；`.env` 记住 `SUPERDIVE_PLANNER=qwen_realtime`；CLI 支持 `--planner qwen_realtime`
-- [x] 9 个 fake-session 单测：会话配置/工具 schema、静音先于图、工具结果回传、散文回复/非法 JSON/错误事件、截图压缩到协议限制内、归一化坐标与越界拒绝、8 轮后轮换并携带历史、裸 JSON 回退
+- [x] 10 个 fake-session 单测：会话配置/工具 schema、静音先于图、工具结果回传、散文回复/非法 JSON/错误事件、截图压缩到协议限制内、归一化坐标与越界拒绝、8 轮后轮换并携带历史、裸 JSON 回退、漏 `"y"` 坐标简写修复
 - [x] **真实百炼 Key 端到端验证**：`runs/20261224-163216`，任务「打开豆包发你好」，5 步 12.4s：launch 豆包 → click 输入框 → type 你好 → click 发送 → done；另截屏 `runs/state-after-live-success.jpg` 确认豆包中出现“你好”及回复。首步约 2.9–3.5s，第二步 TTFB 0.156s / 总 1.11s
+- [x] v0.3.1：真实 GUI 运行 `gui-20261224-165506-122` 中，Qwen 第二步返回 `{"thought":"点击新建按钮","action":"click","x":305, 194}`（漏 `"y"` 键）；planner 已定向修复 `x/from_x/to_x` 紧凑坐标对并补回对应 y 键（单测验证 305,194 → 585.6,232.8 像素），其他非法 JSON 仍拒绝
 - [ ] 连续推帧/流式多动作、语音输入/播报、断线重连与取消；当前仍是一步一等待
 
 ## 下一步

@@ -17,6 +17,7 @@ import base64
 import copy
 import io
 import json
+import re
 import time
 from typing import Any, Callable, Iterator
 
@@ -51,6 +52,8 @@ Realtime tool mode:
 - After typing into an app or clicking a send/submit button, the effect may not appear in the
   screenshot on the same turn. If you have not yet seen the message/conversation change, call
   wait (0.5-1s) and verify on the next screenshot instead of immediately claiming done.
+- Coordinates must be written as proper JSON with BOTH keys, e.g. {"x": 305, "y": 194}.
+  Never write {"x": 305, 194} or omit the y key; quote every key and separate every pair with a comma.
 """
 
 
@@ -177,6 +180,39 @@ def _history_summary(history: list[dict[str, Any]], limit: int = 6) -> str:
         result = str(item.get("result") or item.get("error") or "")[:240]
         lines.append("%d. %s -> %s" % (index, _brief_action(item.get("action")), result))
     return "\n".join(lines)
+
+
+_COORD_SHORTHAND = re.compile(
+    r'"(x|from_x|to_x)"\s*:\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*(?=[,}])'
+)
+_Y_FOR_X = {"x": "y", "from_x": "from_y", "to_x": "to_y"}
+
+
+def _repair_tool_arguments(arguments: str | None) -> dict[str, Any] | None:
+    """Repair only the known Qwen realtime JSON-format slips; return None otherwise.
+
+    Live run `gui-20261224-165506-122` gave::
+
+        {"thought": "点击新建按钮", "action": "click", "x": 305, 194}
+
+    i.e. the y key was omitted but its value was present.  We fill in ``"y"``
+    (or from_y/to_y) rather than guessing coordinates.  Missing commas and
+    trailing commas are also handled.  Anything else is rejected.
+    """
+
+    if not arguments or not isinstance(arguments, str):
+        return None
+    repaired = _COORD_SHORTHAND.sub(
+        lambda m: '"%s": %s, "%s": %s' % (m.group(1), m.group(2), _Y_FOR_X[m.group(1)], m.group(3)),
+        arguments,
+    )
+    repaired = re.sub(r'(?<=[0-9"}])\s+(?="[A-Za-z_][A-Za-z0-9_]*"\s*:)', ", ", repaired)
+    repaired = re.sub(r",\s*([}\]])", r"\1", repaired)
+    try:
+        value = json.loads(repaired)
+    except (TypeError, ValueError):
+        return None
+    return value if isinstance(value, dict) else None
 
 
 class QwenRealtimePlanner:
@@ -456,6 +492,8 @@ class QwenRealtimePlanner:
                         parsed = parse_plan(self.last_text)
                     except PlannerError:
                         parsed = None
+                    if parsed is None:
+                        parsed = _repair_tool_arguments(self.last_text)
                     if isinstance(parsed, dict) and parsed.get("action"):
                         payload = _normalized_coords_to_frame(parsed, frame)
                 if payload is None:
@@ -475,7 +513,10 @@ class QwenRealtimePlanner:
             try:
                 payload = json.loads(arguments or "{}")
             except (TypeError, ValueError) as exc:
-                raise PlannerError("实时模型工具参数不是合法 JSON：%s" % str(arguments)[:260]) from exc
+                payload = _repair_tool_arguments(arguments)
+                if payload is None:
+                    raise PlannerError("实时模型工具参数不是合法 JSON：%s" % str(arguments)[:260]) from exc
+                self.last_timing["arguments_repaired"] = True
             if not isinstance(payload, dict):
                 raise PlannerError("实时模型工具参数必须是 JSON object")
             payload = _normalized_coords_to_frame(payload, frame)

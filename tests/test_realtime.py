@@ -219,6 +219,21 @@ class QwenRealtimePlannerTests(unittest.TestCase):
         self.assertIn("不是合法 JSON", str(ctx.exception))
         planner.close()
 
+    def test_coordinate_shorthand_missing_y_key_is_repaired(self):
+        events = [
+            {"type": "session.updated", "session": {}},
+            {"type": "response.function_call_arguments.done", "call_id": "c1", "name": TOOL_NAME,
+             "arguments": '{"thought":"点击新建按钮","action":"click","x":305, 194}'},
+            {"type": "response.done", "response": {"id": "r1", "output": []}},
+        ]
+        planner, session = self.make_planner(events)
+        action = planner.plan("打开WPS新建文档", make_frame(), [], dry_run=True)
+        self.assertEqual(normalize_action(action), {
+            "action": "click", "thought": "点击新建按钮", "x": 585.6, "y": 232.8,
+        })
+        self.assertTrue(planner.last_timing.get("arguments_repaired"))
+        planner.close()
+
     def test_out_of_range_normalized_coordinate_is_rejected(self):
         events = [
             {"type": "session.updated", "session": {}},
