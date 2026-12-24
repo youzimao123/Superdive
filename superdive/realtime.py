@@ -49,6 +49,7 @@ Realtime tool mode:
 - COORDINATE CONVENTION FOR THIS REALTIME SESSION (overrides the pixel examples above):
   x and y are NOT screenshot pixels. Output normalized numbers in the range 0..1000:
   x=0 is the left edge, x=1000 the right edge; y=0 the top edge, y=1000 the bottom edge.
+  Values above 1000 are invalid even if the screenshot is 1280x800; NEVER output image pixel coordinates.
   This applies to x, y, from_x, from_y, to_x and to_y. Superdive converts them to screen coordinates.
 - After typing into an app or clicking a send/submit button, the effect may not appear in the
   screenshot on the same turn. If you have not yet seen the message/conversation change, call
@@ -604,7 +605,16 @@ class QwenRealtimePlanner:
                                 pending_call_id = str(call_id)
 
                 if payload is not None:
-                    payload = _normalized_coords_to_frame(payload, frame)
+                    try:
+                        payload = _normalized_coords_to_frame(payload, frame)
+                    except PlannerError as exc:
+                        failure_text = "%s；原始参数：%s" % (
+                            exc, json.dumps(payload, ensure_ascii=False)[:300],
+                        )
+                        failure_retryable = True
+                        payload = None
+
+                if payload is not None:
                     payload.setdefault("thought", "")
                     if from_text:
                         self._pending_text_reply = True
@@ -627,24 +637,34 @@ class QwenRealtimePlanner:
                 # the same session; nothing was executed for these arguments.
                 if failure_retryable and retries == 0 and self._turns_in_session < self.max_turns_per_session:
                     retries += 1
+                    if "归一化" in failure_text or "0–1000" in failure_text:
+                        correction = (
+                            "ERROR: your coordinates used the wrong scale. x and y MUST be NORMALIZED to 0..1000, "
+                            "NOT image pixels: x=0 left edge, x=1000 right edge; y=0 top, y=1000 bottom. "
+                            "Values above 1000 are invalid (even on a 1280x800 screenshot). "
+                            "No action was executed. Call computer_action again for the SAME step with normalized "
+                            "coordinates and strictly valid JSON."
+                        )
+                    else:
+                        correction = (
+                            "ERROR: your computer_action arguments were not usable. No action was executed. "
+                            "Call computer_action again with STRICTLY valid JSON, including both the x and y keys, "
+                            "e.g. {\"action\":\"click\",\"x\":305,\"y\":194}."
+                        )
+                    detail = " Details: %s" % failure_text[:500]
                     if calls and calls[0][0]:
                         session.create_item({
                             "type": "function_call_output",
                             "call_id": str(calls[0][0]),
-                            "output": (
-                                "ERROR: your computer_action arguments were not usable (%s). "
-                                "No action was executed. Call computer_action again with STRICTLY valid JSON, "
-                                "including both the x and y keys, e.g. {\"action\":\"click\",\"x\":305,\"y\":194}."
-                            ) % failure_text[:300],
+                            "output": correction + detail,
                         })
                     else:
                         session.create_item({
                             "type": "message",
                             "role": "user",
                             "content": [{"type": "input_text", "text": (
-                                "Your previous reply was not usable (%s). Do not answer with prose. "
-                                "Call computer_action exactly once now with valid JSON arguments for the next "
-                                "action; coordinates use both x and y keys." % failure_text[:300]
+                                "Your previous reply was not usable. Do not answer with prose. "
+                                + correction + detail
                             )}],
                         })
                     self._response_active = True

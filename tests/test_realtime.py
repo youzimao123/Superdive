@@ -325,11 +325,40 @@ class QwenRealtimePlannerTests(unittest.TestCase):
             {"type": "session.updated", "session": {}},
             tool_done("c1", {"action": "click", "x": 1500, "y": 500}),
             {"type": "response.done", "response": {"id": "r1", "output": []}},
+            tool_done("c2", {"action": "click", "x": 1500, "y": 500}),
+            {"type": "response.done", "response": {"id": "r2", "output": []}},
         ]
         planner, session = self.make_planner(events)
         with self.assertRaises(PlannerError) as ctx:
             planner.plan("打开豆包", make_frame(), [], dry_run=True)
         self.assertIn("0–1000", str(ctx.exception))
+        self.assertIn("原始参数", str(ctx.exception))
+        self.assertEqual(len(session.named("create_response")), 2)
+        correction = session.named("create_item")[-1]
+        self.assertEqual(correction["type"], "function_call_output")
+        self.assertIn("NOT image pixels", correction["output"])
+        planner.close()
+
+    def test_out_of_range_coordinates_retry_with_normalized_hint_then_succeed(self):
+        events = [
+            {"type": "session.updated", "session": {}},
+            tool_done("c1", {"thought": "点击行距按钮", "action": "click", "x": 1082.0, "y": 162.0}),
+            {"type": "response.done", "response": {"id": "r1", "output": []}},
+            tool_done("c2", {"thought": "点击行距按钮", "action": "click", "x": 562, "y": 162}),
+            {"type": "response.done", "response": {"id": "r2", "output": []}},
+        ]
+        planner, session = self.make_planner(events)
+        action = planner.plan("打开WPS设置行距", make_frame(), [], dry_run=True)
+        self.assertEqual(action["action"], "click")
+        self.assertEqual(action["x"], round(562 / 1000.0 * 1920, 2))
+        self.assertEqual(action["y"], round(162 / 1000.0 * 1200, 2))
+        self.assertEqual(planner.last_timing.get("retries"), 1)
+        correction = session.named("create_item")[-1]
+        self.assertEqual(correction["type"], "function_call_output")
+        self.assertEqual(correction["call_id"], "c1")
+        self.assertIn("NORMALIZED to 0..1000", correction["output"])
+        self.assertIn("NOT image pixels", correction["output"])
+        self.assertEqual(planner._pending_call_id, "c2")
         planner.close()
 
     def test_rotates_session_and_carries_history_after_turn_limit(self):
