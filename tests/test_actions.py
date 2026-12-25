@@ -36,6 +36,36 @@ class ActionTests(unittest.TestCase):
             target.return_value.send.assert_called_with(0x020A, 100, 200, 0xff88 << 16)
             physical.assert_not_called()
 
+    def test_chrome_hit_codes_only_allow_caption_and_resize_borders(self):
+        from superdive.actions import _chrome_kind
+
+        self.assertEqual(_chrome_kind(2), "caption")
+        for code in (10, 11, 12, 13, 14, 15, 16, 17, 18):
+            self.assertEqual(_chrome_kind(code), "border")
+        for code in (0, 1, 3, 4, 8, 9, 20, 21):
+            self.assertEqual(_chrome_kind(code), "")
+
+    def test_titlebar_click_uses_window_chrome_instead_of_client_click(self):
+        from unittest.mock import call
+
+        from superdive.actions import WindowsExecutor
+
+        executor = WindowsExecutor.__new__(WindowsExecutor)
+        with patch("superdive.actions._WindowPointer") as pointer_cls, \
+                patch("superdive.actions._send_inputs") as physical, \
+                patch("superdive.actions.time.sleep"):
+            pointer = pointer_cls.return_value
+            pointer.non_client = True
+            pointer.chrome_click.side_effect = ["activated window via title bar", "maximized window via title bar"]
+            self.assertEqual(executor.execute({"action": "click", "x": 10, "y": 20}, make_frame()),
+                             "activated window via title bar")
+            pointer_cls.assert_called_with(20, 40, activate=True, allow_chrome=True)
+            self.assertEqual(executor.execute({"action": "double_click", "x": 10, "y": 20}, make_frame()),
+                             "maximized window via title bar")
+            self.assertEqual(pointer.chrome_click.call_args_list, [call(1), call(2)])
+            pointer.send.assert_not_called()
+            physical.assert_not_called()
+
     def test_post_message_failure_names_elevated_target_and_keeps_diagnostics(self):
         error = _post_message_error(
             {"title": "Watt Toolkit", "process": "Steam++.exe", "elevated": True}, 5,

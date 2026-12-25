@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import sys
@@ -16,7 +17,7 @@ from PySide6.QtWidgets import QApplication, QDialog, QMenu, QSystemTrayIcon
 
 from . import __version__
 from .actions import ActionError, WindowsExecutor, scale_point
-from .capture import ScreenSampler
+from .capture import Frame, ScreenSampler
 from .config import RealtimeConfig, env_text, load_dotenv, update_dotenv
 from .desktop import HotkeyListener, SingleInstance
 from .loop import LoopResult, run_task
@@ -29,12 +30,15 @@ from .ui.dialogs import ConsentDialog, SettingsDialog, notice
 from .ui.icons import icon
 from .ui.main_window import MainWindow
 from .ui.style import BLUE, GREEN, RED, setup_style
-from .voice import MAX_RECORD_SECONDS, MicrophoneRecorder, VoiceError, WindowsSpeaker, env_flag, transcribe_wav
+from .voice import (
+    MAX_RECORD_SECONDS, ContinuousListener, MicrophoneRecorder, VoiceError, WindowsSpeaker, env_flag, transcribe_wav,
+)
 
 MAX_STEPS = 60
 MAX_SECONDS = 900.0
 SAMPLE_WIDTH = 1920
 SAMPLE_JPEG_QUALITY = 78
+CONTINUOUS_RESULT_HOLD_MS = 1400
 
 
 def default_planner() -> str:
@@ -53,7 +57,7 @@ class SuperdiveApp(QObject):
     # Worker threads only communicate through queued signals. Widgets stay on the GUI thread.
     step_ready = Signal(dict)
     finished = Signal(object)
-    voice_ready = Signal(str, str)
+    voice_ready = Signal(str, str, int)
     summoned = Signal()
 
     def __init__(self, instance: SingleInstance | None = None, *, app_dir: Path | None = None,
@@ -76,15 +80,23 @@ class SuperdiveApp(QObject):
         self.last_result: LoopResult | None = None
         self._last_task = ""
         self._last_step = ""
+        self._last_frame: Frame | None = None
+        self._last_action: dict[str, Any] = {}
         self._preview = False
         self._planner = None
         self._was_visible = True
         self._recorder: MicrophoneRecorder | None = None
+        self._voice_listener: ContinuousListener | None = None
         self._speaker = WindowsSpeaker()
         self._voice_source = "main"
+        self._continuous_active = False
+        self._voice_turn_user = ""
+        self._voice_conversation: list[dict[str, str]] = []
+        self._voice_generation = 0
 
-        self.window = MainWindow(voice_input=env_flag("SUPERDIVE_VOICE_INPUT"),
-                                 voice_output=env_flag("SUPERDIVE_VOICE_OUTPUT"))
+        voice_input = env_flag("SUPERDIVE_VOICE_INPUT")
+        self.window = MainWindow(voice_input=voice_input, voice_output=env_flag("SUPERDIVE_VOICE_OUTPUT"),
+                                 voice_continuous=env_flag("SUPERDIVE_VOICE_CONTINUOUS") and voice_input)
         self.topbar = TopBar()
         self.overlay = ObservationOverlay()
         self.hotkey = HotkeyListener(self.summoned.emit)
@@ -93,6 +105,8 @@ class SuperdiveApp(QObject):
         self._launch_timer.timeout.connect(self._start_worker)
         self._record_timer = QTimer(self, interval=100)
         self._record_timer.timeout.connect(self._poll_mic)
+        self._resume_timer = QTimer(self, singleShot=True, interval=CONTINUOUS_RESULT_HOLD_MS)
+        self._resume_timer.timeout.connect(self._resume_continuous)
         self._bind_views()
         self._refresh_model()
         self._voice_state("idle")
@@ -112,6 +126,7 @@ class SuperdiveApp(QObject):
         w.bar_requested.connect(bar.summon)
         w.mode_changed.connect(self._mode)
         w.voice_input.toggled.connect(self._save_voice)
+        w.voice_continuous.toggled.connect(self._save_voice)
         w.voice_output.toggled.connect(self._save_voice)
         w.voice_requested.connect(lambda: self.toggle_voice("main"))
         w.editor.textChanged.connect(self._sync_bar)
@@ -199,6 +214,8 @@ class SuperdiveApp(QObject):
 
     def _new_task(self):
         if not self.session_active:
+            if self._continuous_active:
+                self._end_continuous()
             self.window.editor.clear()
             self.window.activity.show_tab(0)
             self.topbar.edit()
@@ -223,7 +240,7 @@ class SuperdiveApp(QObject):
         self.topbar.set_model(self.planner_mode, self.model_name, self.window.preview)
 
     def open_settings(self, *, provider=None):
-        if self.session_active or self.window.voice_state != "idle":
+        if self.session_active or self.window.voice_state != "idle" or self._continuous_active:
             return
         parent = self.window if self.window.isVisible() else self.topbar
         dialog = SettingsDialog(parent, provider or self.planner_mode, self.env_path)
@@ -281,10 +298,14 @@ class SuperdiveApp(QObject):
         notice(self.topbar, "已撤回控制授权", "下次开始执行任务时，Superdive 会重新请求授权。")
 
     # -------------------------------------------------------------- one task
-    def start_task(self):
+    def start_task(self, task: str | None = None, *, display_task: str | None = None):
         if self.session_active or self._starting or self.window.voice_state != "idle":
             return False
-        task = self.window.editor.toPlainText().strip()
+        if self._continuous_active and not self._voice_turn_user:
+            self._end_continuous(show_idle=False)
+        if task is None:
+            task = self.window.editor.toPlainText().strip()
+        task = task.strip()
         if not task:
             if self.window.isActiveWindow():
                 self.window.editor.setFocus()
@@ -293,6 +314,8 @@ class SuperdiveApp(QObject):
                 self.topbar.entry.setFocus()
                 self.topbar.entry.setPlaceholderText("请先输入任务")
             return False
+        if display_task is None:
+            display_task = task
         self._starting = True
         try:
             self._speaker.stop()
@@ -305,7 +328,7 @@ class SuperdiveApp(QObject):
                 if close:
                     close()
                 return False
-            self._begin(task, planner, preview)
+            self._begin(task, planner, preview, display_task=display_task)
             return True
         except Exception as exc:
             self._cleanup_session()
@@ -314,22 +337,25 @@ class SuperdiveApp(QObject):
         finally:
             self._starting = False
 
-    def _begin(self, task: str, planner: Any, preview: bool):
+    def _begin(self, task: str, planner: Any, preview: bool, *, display_task: str | None = None):
         self._last_task = task
         self._preview = preview
         self._last_step = ""
+        self._last_frame = None
+        self._last_action = {}
         self.last_result = None
         self._planner = planner
         self._was_visible = self.window.isVisible() and not self.window.isMinimized()
         self.session_active = True
         self.window.set_running(True)
-        self.window.activity.begin(task, self.model_name, preview)
+        self.window.activity.begin(display_task or task, self.model_name, preview)
         stamp = time.strftime("gui-%Y%m%d-%H%M%S") + "-%03d" % (int(time.time()*1000) % 1000)
         self.current_log = self.app_dir / "runs" / stamp / "steps.jsonl"
         try:
             self.current_log.parent.mkdir(parents=True, exist_ok=True)
             (self.current_log.parent / "run.json").write_text(json.dumps({
-                "task": task, "model": self.model_name, "preview": preview,
+                "task": display_task or task, "model": self.model_name, "preview": preview,
+                "voice_conversation": self._continuous_active,
                 "started_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "app_version": __version__,
             }, ensure_ascii=False, indent=2), encoding="utf-8")
         except OSError:
@@ -382,13 +408,59 @@ class SuperdiveApp(QObject):
             if self._launch_timer.isActive():
                 self._finish(LoopResult("stopped", 0, "已停止"))
 
+    def _save_failure_frame(self, frame, action, label):
+        """Save the last screenshot with a red marker at the attempted click."""
+
+        if frame is None or self.current_log is None:
+            return None
+        try:
+            from PIL import Image, ImageDraw
+
+            image = Image.open(io.BytesIO(frame.jpeg)).convert("RGB")
+            draw = ImageDraw.Draw(image)
+            scale_x = image.width / float(frame.width or image.width)
+            scale_y = image.height / float(frame.height or image.height)
+            action = action if isinstance(action, dict) else {}
+            details = str(label)
+            target = None
+            if action.get("action") == "drag" and "to_x" in action and "to_y" in action:
+                target = ("to_x", "to_y")
+            elif "x" in action and "y" in action:
+                target = ("x", "y")
+            if target is not None:
+                try:
+                    px = int(round(float(action[target[0]]) * scale_x))
+                    py = int(round(float(action[target[1]]) * scale_y))
+                except (TypeError, ValueError):
+                    target = None
+                else:
+                    size = max(12, int(round(image.width * 0.010)))
+                    width = max(2, size // 4)
+                    draw.ellipse((px - size, py - size, px + size, py + size),
+                                 outline=(255, 72, 72), width=width)
+                    draw.line((px - int(size * 1.6), py, px + int(size * 1.6), py),
+                              fill=(255, 72, 72), width=width)
+                    draw.line((px, py - int(size * 1.6), px, py + int(size * 1.6)),
+                              fill=(255, 72, 72), width=width)
+                    details += "  %s (%s, %s)" % (action.get("action", ""), action[target[0]], action[target[1]])
+            banner = max(28, int(round(image.height * 0.028)))
+            draw.rectangle((0, 0, image.width, banner), fill=(20, 30, 50))
+            draw.text((12, max(6, (banner - 14) // 2)), details[:160], fill=(255, 255, 255))
+            path = self.current_log.parent / ("failure-%s.png" % label)
+            image.save(path, format="PNG")
+            return path
+        except Exception:
+            return None
+
     def _on_step(self, event):
         if self._closing or not self.session_active:
             return
         frame = event["frame"]
+        self._last_frame = frame
         self._last_step = self.window.activity.update_step(event, self._preview)
         self.topbar.status.setText(f"第 {event['step']} 步  ·  {self._last_step}")
         action = event.get("action") or {}
+        self._last_action = action or event.get("action_raw") or {}
         if not event.get("error"):
             target = ("to_x", "to_y") if action.get("action") == "drag" else ("x", "y")
             if all(k in action for k in target):
@@ -400,6 +472,11 @@ class SuperdiveApp(QObject):
             data = {k: v for k, v in event.items() if k != "frame"}
             data.update(time=time.strftime("%Y-%m-%d %H:%M:%S"), frame_index=frame.index,
                         frame_size=[frame.width, frame.height], screen_size=[frame.screen_width, frame.screen_height])
+            if event.get("error"):
+                shot = self._save_failure_frame(frame, self._last_action,
+                                                "step-%02d" % int(event.get("step") or 0))
+                if shot is not None:
+                    data["failure_screenshot"] = shot.name
             try:
                 with self.current_log.open("a", encoding="utf-8") as output:
                     output.write(json.dumps(data, ensure_ascii=False) + "\n")
@@ -428,6 +505,7 @@ class SuperdiveApp(QObject):
     def _finish(self, result: LoopResult):
         if self._closing:
             return
+        was_continuous = self._continuous_active
         self.last_result = result
         self._cleanup_session()
         preview = result.status == "preview"
@@ -443,6 +521,23 @@ class SuperdiveApp(QObject):
             message = f"已执行 {result.steps} 步" if not self._preview else "已取消预览"
         if self.planner_mode == "mock" and result.status == "done":
             message = "离线流程已跑通，没有操作鼠标或键盘。"
+        if was_continuous and result.status == "stopped":
+            self._end_continuous(show_idle=False)
+            was_continuous = False
+        if was_continuous and self._voice_turn_user:
+            summary = " ".join(str(message or result.message).split())
+            self._voice_conversation.append({
+                "user": self._voice_turn_user[:600],
+                "assistant": summary[:600],
+            })
+            self._voice_conversation = self._voice_conversation[-6:]
+        self._voice_turn_user = ""
+        if result.status not in ("done", "preview", "stopped"):
+            shot = self._save_failure_frame(self._last_frame, self._last_action, "final-%s" % result.status)
+            if shot is not None:
+                self.window.activity.add(
+                    "诊断", "已保存出问题时的截图（红圈为点击位置）：%s" % shot.name, BLUE,
+                )
         info = f"{result.steps} 步  ·  {result.elapsed:.1f} 秒"
         self.window.activity.add(title, "只展示下一步建议。" if preview else message,
                                  RED if error else BLUE if preview else GREEN, info)
@@ -452,6 +547,8 @@ class SuperdiveApp(QObject):
             self.show_main()
         if self.window.voice_output.isChecked():
             self._speaker.speak(f"{title}。{message}"[:300])
+        if was_continuous and self._continuous_active:
+            self._resume_timer.start(CONTINUOUS_RESULT_HOLD_MS)
 
     # -------------------------------------------------------------- dictation
     def _voice_state(self, state):
@@ -460,15 +557,26 @@ class SuperdiveApp(QObject):
 
     def _save_voice(self):
         input_on = self.window.voice_input.isChecked()
+        if not input_on and self.window.voice_continuous.isChecked():
+            with QSignalBlocker(self.window.voice_continuous):
+                self.window.voice_continuous.setChecked(False)
+        self.window.voice_continuous.setEnabled(input_on)
+        continuous_on = self.window.voice_continuous.isChecked()
         output_on = self.window.voice_output.isChecked()
         if not input_on and self._recorder:
             self._recorder.cancel()
             self._recorder = None
             self._record_timer.stop()
             self._voice_state("idle")
+        if (not input_on or not continuous_on) and self._continuous_active:
+            self._end_continuous()
         if not output_on:
             self._speaker.stop()
-        updates = {"SUPERDIVE_VOICE_INPUT": str(int(input_on)), "SUPERDIVE_VOICE_OUTPUT": str(int(output_on))}
+        updates = {
+            "SUPERDIVE_VOICE_INPUT": str(int(input_on)),
+            "SUPERDIVE_VOICE_CONTINUOUS": str(int(continuous_on)),
+            "SUPERDIVE_VOICE_OUTPUT": str(int(output_on)),
+        }
         try:
             update_dotenv(self.env_path, updates)
         except OSError as exc:
@@ -477,6 +585,15 @@ class SuperdiveApp(QObject):
         self._voice_state(self.window.voice_state)
 
     def toggle_voice(self, source):
+        if self._continuous_active:
+            if self._voice_listener is not None:
+                self._end_continuous()
+                return
+            if self.session_active or self._starting or self.window.voice_state != "idle":
+                return
+            self._resume_timer.stop()
+            self._start_continuous_listen()
+            return
         if self._recorder:
             self._stop_mic()
             return
@@ -490,6 +607,9 @@ class SuperdiveApp(QObject):
                 self.open_settings(provider="qwen_realtime")
             return
         self._speaker.stop()
+        if self.window.voice_continuous.isChecked():
+            self._start_continuous_conversation(source)
+            return
         recorder = MicrophoneRecorder()
         try:
             recorder.start()
@@ -502,9 +622,80 @@ class SuperdiveApp(QObject):
         self._voice_state("recording")
         self._record_timer.start()
 
+    def _start_continuous_conversation(self, source):
+        self._resume_timer.stop()
+        self._continuous_active = True
+        self._voice_conversation.clear()
+        self._voice_turn_user = ""
+        self._voice_source = source
+        draft = self.window.editor.toPlainText().strip()
+        if draft:
+            self._voice_turn_user = draft
+            if not self.start_task(self._conversation_task(draft), display_task=draft):
+                self._end_continuous()
+            return
+        self._start_continuous_listen()
+
+    def _conversation_task(self, instruction):
+        history = self._voice_conversation[-4:]
+        if not history:
+            return instruction
+        lines = ["这是同一段连续语音对话的后续指令。请结合前面几轮的用户指令和执行结果继续，不要重复已经做过的步骤。"]
+        for index, turn in enumerate(history, 1):
+            lines.append("第%d轮用户：%s" % (index, turn["user"]))
+            lines.append("第%d轮结果：%s" % (index, turn["assistant"]))
+        lines.append("用户最新指令：" + instruction)
+        return "\n".join(lines)
+
+    def _start_continuous_listen(self):
+        if not self._continuous_active or self._voice_listener is not None:
+            return
+        if self.session_active or self._starting or self.window.voice_state != "idle":
+            return
+        if not (self.window.voice_input.isChecked() and self.window.voice_continuous.isChecked()):
+            self._end_continuous()
+            return
+        listener = ContinuousListener()
+        try:
+            listener.start()
+        except VoiceError as exc:
+            self._end_continuous(show_idle=False)
+            self._inform("无法开始连续对话", str(exc), error=True)
+            return
+        self._voice_listener = listener
+        if not self.topbar.isVisible():
+            self.topbar.show()
+        self.topbar.pages.setCurrentWidget(self.topbar.idle)
+        self._voice_state("listening")
+        self._record_timer.start()
+
+    def _close_voice_listener(self):
+        listener, self._voice_listener = self._voice_listener, None
+        if listener is not None:
+            listener.cancel()
+        if self._recorder is None:
+            self._record_timer.stop()
+
     def _poll_mic(self):
-        if self._recorder and (self._recorder.overflowed or self._recorder.duration >= MAX_RECORD_SECONDS):
-            self._stop_mic()
+        if self._recorder:
+            if self._recorder.overflowed or self._recorder.duration >= MAX_RECORD_SECONDS:
+                self._stop_mic()
+            return
+        listener = self._voice_listener
+        if listener is None:
+            self._record_timer.stop()
+            return
+        clips = listener.poll()
+        if not clips:
+            return
+        self._close_voice_listener()
+        if not self._continuous_active:
+            self._voice_state("idle")
+            return
+        self._voice_generation += 1
+        generation = self._voice_generation
+        self._voice_state("recognizing")
+        threading.Thread(target=self._transcribe, args=(clips[0], generation), daemon=True, name="superdive-asr").start()
 
     def _stop_mic(self):
         self._record_timer.stop()
@@ -515,25 +706,35 @@ class SuperdiveApp(QObject):
             self._voice_state("idle")
             self._inform("无法录音", str(exc), error=True)
             return
+        self._voice_generation += 1
+        generation = self._voice_generation
         self._voice_state("recognizing")
-        threading.Thread(target=self._transcribe, args=(wav,), daemon=True, name="superdive-asr").start()
+        threading.Thread(target=self._transcribe, args=(wav, generation), daemon=True, name="superdive-asr").start()
 
-    def _transcribe(self, wav):
+    def _transcribe(self, wav, generation):
         cfg = RealtimeConfig.from_env()
         try:
             text = transcribe_wav(wav, api_key=cfg.api_key or env_text("DASHSCOPE_API_KEY"),
                                   workspace=cfg.workspace, region=cfg.region)
         except Exception as exc:
-            self.voice_ready.emit("", str(exc))
+            self.voice_ready.emit("", str(exc), generation)
         else:
-            self.voice_ready.emit(text, "")
+            self.voice_ready.emit(text, "", generation)
 
-    def _transcribed(self, text, error):
+    def _transcribed(self, text, error, generation):
         if self._closing:
             return
+        if generation != self._voice_generation:
+            return
+        was_continuous = self._continuous_active
         self._voice_state("idle")
         if error:
+            if was_continuous:
+                self._end_continuous(show_idle=False)
             self._inform("语音识别失败", error, error=True)
+            return
+        if was_continuous:
+            self._run_continuous_instruction(text)
             return
         editor = self.window.editor
         editor.moveCursor(QTextCursor.MoveOperation.End)
@@ -542,6 +743,45 @@ class SuperdiveApp(QObject):
             self.topbar.summon()
         else:
             editor.setFocus()
+
+    def _run_continuous_instruction(self, text):
+        text = (text or "").strip()
+        if not text:
+            self._resume_timer.start(200)
+            return
+        self._voice_turn_user = text
+        self.window.editor.setPlainText(text)
+        self.window.editor.moveCursor(QTextCursor.MoveOperation.End)
+        if not self.start_task(self._conversation_task(text), display_task=text):
+            self._end_continuous()
+
+    def _resume_continuous(self):
+        if not self._continuous_active or self.session_active or self._starting:
+            return
+        if self._voice_listener is not None or self.window.voice_state != "idle":
+            return
+        if self.window.voice_output.isChecked():
+            if self._speaker.speaking:
+                self._resume_timer.start(200)
+                return
+            if self._speaker.quiet_seconds < 0.35:
+                self._resume_timer.start(150)
+                return
+        self._start_continuous_listen()
+
+    def _end_continuous(self, *, show_idle: bool = True):
+        was_recognizing = self.window.voice_state == "recognizing"
+        self._continuous_active = False
+        self._resume_timer.stop()
+        self._close_voice_listener()
+        self._voice_conversation.clear()
+        self._voice_turn_user = ""
+        if was_recognizing:
+            self._voice_generation += 1
+        if self.window.voice_state in ("listening", "recognizing"):
+            self._voice_state("idle")
+        if show_idle and not self.session_active:
+            self.topbar.pages.setCurrentWidget(self.topbar.idle)
 
     def quit_app(self):
         if self.session_active and not notice(self.topbar, "任务还在运行", "停止当前任务并退出 Superdive？",
@@ -554,6 +794,9 @@ class SuperdiveApp(QObject):
         if self._closing:
             return
         self._closing = True
+        self._continuous_active = False
+        self._resume_timer.stop()
+        self._close_voice_listener()
         if self.stop_event is not None:
             self.stop_event.set()
         self._cleanup_session()

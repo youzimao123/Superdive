@@ -16,6 +16,23 @@ from . import __version__
 from .capture import Frame
 
 
+DEFAULT_MAX_TOKENS = 16384
+
+
+def _configured_max_tokens() -> int:
+    """Per-reply output budget; 16k tokens leaves room for ~10k Chinese characters."""
+
+    raw = os.environ.get("SUPERDIVE_MAX_TOKENS", "").strip()
+    if raw:
+        try:
+            value = int(raw)
+        except ValueError:
+            value = 0
+        if value > 0:
+            return value
+    return DEFAULT_MAX_TOKENS
+
+
 class PlannerError(RuntimeError):
     """The model endpoint could not produce a usable plan."""
 
@@ -142,7 +159,7 @@ class OpenAICompatiblePlanner:
         api_key: str,
         timeout: float = 60.0,
         history_limit: int = 4,
-        max_tokens: int = 260,
+        max_tokens: int | None = None,
         temperature: float = 0.2,
         stream: bool | None = None,
     ) -> None:
@@ -151,7 +168,7 @@ class OpenAICompatiblePlanner:
         self.api_key = api_key
         self.timeout = float(timeout)
         self.history_limit = int(history_limit)
-        self.max_tokens = int(max_tokens)
+        self.max_tokens = max(1, int(max_tokens)) if max_tokens is not None else _configured_max_tokens()
         self.temperature = float(temperature)
         if stream is None:
             value = os.environ.get("SUPERDIVE_STREAM", "1").strip().lower()
@@ -292,7 +309,23 @@ class OpenAICompatiblePlanner:
         self.last_usage = data.get("usage") if isinstance(data, dict) else None
         timing["complete_seconds"] = round(time.monotonic() - started, 3)
         text = self._extract_reply(data)
-        return parse_plan(text), timing
+        try:
+            finish_reason = (data.get("choices") or [{}])[0].get("finish_reason")
+        except (AttributeError, IndexError, TypeError):
+            finish_reason = None
+        try:
+            return parse_plan(text), timing
+        except PlannerFormatError:
+            if str(finish_reason or "").lower() in ("length", "max_tokens"):
+                raise self._length_error(finish_reason) from None
+            raise
+
+    def _length_error(self, finish_reason: Any) -> PlannerError:
+        return PlannerError(
+            "模型回复太长，在动作 JSON 写完前就用完了单次输出预算"
+            "（max_tokens=%d，finish_reason=%s）。可以把内容拆成几段再试，"
+            "或在 .env 里调大 SUPERDIVE_MAX_TOKENS。" % (self.max_tokens, finish_reason or "length")
+        )
 
     def _stream_request(self, body: dict[str, Any], headers: dict[str, str],
                         started: float) -> tuple[dict[str, Any] | None, str, dict[str, Any], bool]:
@@ -440,6 +473,8 @@ class OpenAICompatiblePlanner:
         if "first_token_seconds" not in timing:
             timing["first_token_seconds"] = round(time.monotonic() - started, 3)
         timing["complete_seconds"] = round(time.monotonic() - started, 3)
+        if result is None and text and str(finish_reason or "").lower() in ("length", "max_tokens"):
+            raise self._length_error(finish_reason)
         return result, text, timing, bool(saw_sse)
 
     def plan(self, task: str, frame: Frame, history: list[dict[str, Any]], *, dry_run: bool = False) -> dict[str, Any]:

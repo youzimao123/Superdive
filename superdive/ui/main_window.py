@@ -76,7 +76,7 @@ class MainWindow(QWidget):
     bar_requested = Signal()
     stop_requested = Signal()
 
-    def __init__(self, *, voice_input=False, voice_output=False, available=None):
+    def __init__(self, *, voice_input=False, voice_output=False, voice_continuous=False, available=None):
         super().__init__(None, Qt.WindowType.Window | Qt.WindowType.FramelessWindowHint)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setWindowTitle("Superdive")
@@ -99,12 +99,12 @@ class MainWindow(QWidget):
         self.preview = False
         self.running = False
         self.voice_state = "idle"
-        self._build(voice_input, voice_output, h)
+        self._build(voice_input, voice_output, voice_continuous, h)
         self.set_preview(False)
         self.set_voice_state("idle")
         self.focus_task = QShortcut("Ctrl+L", self, self.editor.setFocus)
 
-    def _build(self, voice_input, voice_output, h):
+    def _build(self, voice_input, voice_output, voice_continuous, h):
         compact = self.compact
         tight = h < 460
         margin = self.inset_x
@@ -190,10 +190,14 @@ class MainWindow(QWidget):
         footer.setFixedHeight(44 if tight else 52 if compact else 66)
         options = row(footer, 14 if compact else 22, (margin - 3, 0, margin - 6, 0))
         self.voice_input = Switch("语音输入", "mic", voice_input)
+        self.voice_continuous = Switch("连续对话", "wave", voice_continuous)
         self.voice_output = Switch("结果播报", "sound", voice_output)
         self.voice_input.setToolTip("启用麦克风按钮，点击后才会录音")
+        self.voice_continuous.setToolTip("点一次麦克风后持续聆听；每说完一句自动执行，再继续听下一句")
+        self.voice_continuous.setEnabled(bool(voice_input))
         self.voice_output.setToolTip("用 Windows 语音读出任务结果")
         options.addWidget(self.voice_input)
+        options.addWidget(self.voice_continuous)
         options.addWidget(self.voice_output)
         options.addStretch()
         self.summon = button("唤起悬浮条", self.bar_requested.emit, "link", "bar", height=32, size=17, pad=5)
@@ -266,16 +270,17 @@ class MainWindow(QWidget):
     def set_voice_state(self, state):
         self.voice_state = state
         self.mic.setVisible(self.voice_input.isChecked())
-        recording = state == "recording"
-        self.mic.setToolTip("停止录音" if recording else "语音输入")
+        active = state in ("recording", "listening")
+        self.mic.setToolTip({"recording": "停止录音", "listening": "结束连续对话"}.get(state, "语音输入"))
         self.mic.setAccessibleName(self.mic.toolTip())
         self.mic.setEnabled(state != "recognizing" and not self.running)
-        tint(self.mic, "danger" if recording else "quiet", "stop" if recording else "mic", radius=13, pad=0)
+        tint(self.mic, "danger" if active else "quiet", "stop" if active else "mic", radius=13, pad=0)
         self.run_button.setEnabled(state == "idle")
         if state == "idle":
             self.set_preview(self.preview)
         else:
-            self.run_button.setText("正在录音…" if recording else "识别中…")
+            self.run_button.setText({"recording": "正在录音…", "recognizing": "识别中…",
+                                     "listening": "正在聆听…"}.get(state, "识别中…"))
 
     def paintEvent(self, event):
         p = QPainter(self)

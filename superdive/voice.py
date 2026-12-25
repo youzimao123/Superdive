@@ -10,11 +10,16 @@ from __future__ import annotations
 
 import base64
 import io
+import math
 import os
+import queue
 import subprocess
+import sys
 import threading
 import time
 import wave
+from array import array
+from collections import deque
 from typing import Any
 
 import httpx
@@ -226,6 +231,183 @@ class MicrophoneRecorder:
         self._overflowed = False
 
 
+class UtteranceSegmenter:
+    """Split 16 kHz PCM into utterances at pauses (about 0.8 s of quiet).
+
+    The energy gate follows a simple pre-roll → trigger → silence pattern.
+    Endpoint detection is inspired by dsh-whaley's MIT-licensed batch VAD,
+    with thresholds tuned for the default Windows microphone and short commands.
+    """
+
+    FRAME_BYTES = 640  # 20 ms of 16 kHz signed 16-bit mono PCM.
+
+    def __init__(
+        self,
+        *,
+        pre_roll_frames: int = 18,
+        trigger_frames: int = 3,
+        silence_frames: int = 40,
+        min_speech_frames: int = 8,
+        max_frames: int = 1400,
+        min_threshold: float = 320.0,
+    ) -> None:
+        self.pre_roll_frames = int(pre_roll_frames)
+        self.trigger_frames = int(trigger_frames)
+        self.silence_frames = int(silence_frames)
+        self.min_speech_frames = int(min_speech_frames)
+        self.max_frames = int(max_frames)
+        self.min_threshold = float(min_threshold)
+        self._ring: deque[bytes] = deque(maxlen=self.pre_roll_frames)
+        self._carry = b""
+        self._capture: list[bytes] | None = None
+        self._speech_frames = 0
+        self._silence_frames = 0
+        self._loud_frames = 0
+        self._capture_gate = 0.0
+        self._noise_floor = 55.0
+
+    def _gate(self) -> float:
+        return max(self.min_threshold, min(1500.0, self._noise_floor * 3.0))
+
+    @staticmethod
+    def _rms(frame: bytes) -> float:
+        samples = array("h")
+        samples.frombytes(frame)
+        if sys.byteorder != "little":
+            samples.byteswap()
+        if not samples:
+            return 0.0
+        return math.sqrt(sum(sample * sample for sample in samples) / len(samples))
+
+    def _finish(self, out: list[bytes]) -> None:
+        capture, self._capture = self._capture, None
+        if capture is not None and self._speech_frames >= self.min_speech_frames:
+            out.append(b"".join(capture))
+
+    def _process(self, frame: bytes, out: list[bytes]) -> None:
+        energy = self._rms(frame)
+        if self._capture is None:
+            gate = self._gate()
+            self._ring.append(frame)
+            if energy >= gate:
+                self._noise_floor = self._noise_floor * 0.995 + min(energy, 500.0) * 0.005
+                self._loud_frames += 1
+                if self._loud_frames >= self.trigger_frames:
+                    self._capture = list(self._ring)
+                    self._speech_frames = self._loud_frames
+                    self._silence_frames = 0
+                    self._capture_gate = gate * 0.65
+                    self._ring.clear()
+                    self._loud_frames = 0
+                    if len(self._capture) >= self.max_frames:
+                        self._finish(out)
+            else:
+                self._noise_floor = self._noise_floor * 0.985 + energy * 0.015
+                self._loud_frames = 0
+            return
+        self._capture.append(frame)
+        if energy >= self._capture_gate:
+            self._silence_frames = 0
+            self._speech_frames += 1
+        else:
+            self._silence_frames += 1
+        if len(self._capture) >= self.max_frames or self._silence_frames >= self.silence_frames:
+            self._finish(out)
+
+    def push(self, chunk: bytes) -> list[bytes]:
+        """Feed PCM bytes (any length); return zero or more complete utterances."""
+
+        out: list[bytes] = []
+        if not chunk:
+            return out
+        data = self._carry + chunk
+        offset = 0
+        while len(data) - offset >= self.FRAME_BYTES:
+            frame = data[offset:offset + self.FRAME_BYTES]
+            self._process(frame, out)
+            offset += self.FRAME_BYTES
+        self._carry = data[offset:]
+        return out
+
+    def flush(self) -> list[bytes]:
+        """Finish an utterance currently being captured (used when stopping)."""
+
+        out: list[bytes] = []
+        self._finish(out)
+        self._ring.clear()
+        self._loud_frames = 0
+        self._carry = b""
+        return out
+
+
+class ContinuousListener:
+    """Keep the microphone open and put complete WAV utterances on a queue.
+
+    The audio callback only segments PCM; transcription is done by the GUI
+    worker thread, so a slow ASR request never blocks the microphone callback.
+    """
+
+    def __init__(self, samplerate: int = 16000, max_seconds: float = 28.0) -> None:
+        if int(samplerate) != 16000:
+            raise ValueError("continuous listening uses 16 kHz PCM")
+        self.samplerate = 16000
+        self._detector = UtteranceSegmenter(max_frames=max(1, int(max_seconds * 50)))
+        self._utterances: queue.Queue[bytes] = queue.Queue()
+        self._stream: Any = None
+
+    def start(self) -> None:
+        if self._stream is not None:
+            return
+        try:
+            import sounddevice as sd
+        except Exception as exc:
+            raise VoiceError("缺少 sounddevice 录音依赖，请重新安装项目依赖") from exc
+
+        def callback(indata: Any, _frames: int, _time_info: Any, _status: Any) -> None:
+            try:
+                for pcm in self._detector.push(bytes(indata)):
+                    self._utterances.put(_pcm_to_wav(pcm, self.samplerate))
+            except Exception:
+                pass
+
+        stream: Any = None
+        try:
+            stream = sd.InputStream(samplerate=self.samplerate, channels=1, dtype="int16", callback=callback)
+            stream.start()
+        except Exception as exc:
+            if stream is not None:
+                try:
+                    stream.close()
+                except Exception:
+                    pass
+            raise VoiceError("无法打开麦克风：%s" % exc) from exc
+        self._stream = stream
+
+    def poll(self) -> list[bytes]:
+        """Return WAV clips completed since the last call."""
+
+        out: list[bytes] = []
+        while True:
+            try:
+                out.append(self._utterances.get_nowait())
+            except queue.Empty:
+                return out
+
+    def cancel(self) -> None:
+        stream, self._stream = self._stream, None
+        if stream is not None:
+            try:
+                stream.stop()
+                stream.close()
+            except Exception:
+                pass
+        while True:
+            try:
+                self._utterances.get_nowait()
+            except queue.Empty:
+                break
+
+
 class WindowsSpeaker:
     """Speak text with the built-in Windows SAPI voice in a background process."""
 
@@ -244,12 +426,28 @@ class WindowsSpeaker:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._proc: subprocess.Popen[Any] | None = None
+        self._speaking = False
+        self._finished_at = time.monotonic()
+
+    @property
+    def speaking(self) -> bool:
+        with self._lock:
+            return self._speaking
+
+    @property
+    def quiet_seconds(self) -> float:
+        with self._lock:
+            if self._speaking:
+                return 0.0
+            return max(0.0, time.monotonic() - self._finished_at)
 
     def speak(self, text: str) -> None:
         text = (text or "").strip()
         if not text:
             return
         self.stop()
+        with self._lock:
+            self._speaking = True
         thread = threading.Thread(target=self._run, args=(text,), daemon=True, name="superdive-tts")
         thread.start()
 
@@ -257,27 +455,31 @@ class WindowsSpeaker:
         env = os.environ.copy()
         env["SUPERDIVE_TTS_TEXT"] = text
         creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        proc: subprocess.Popen[Any] | None = None
         try:
-            proc = subprocess.Popen(
-                ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", self._SCRIPT],
-                env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                creationflags=creationflags,
-            )
-        except Exception:
-            return
-        with self._lock:
-            self._proc = proc
-        try:
-            proc.wait(timeout=max(15.0, min(90.0, len(text) * 0.5 + 15.0)))
-        except Exception:
             try:
-                proc.kill()
+                proc = subprocess.Popen(
+                    ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", self._SCRIPT],
+                    env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    creationflags=creationflags,
+                )
             except Exception:
-                pass
+                return
+            with self._lock:
+                self._proc = proc
+            try:
+                proc.wait(timeout=max(15.0, min(90.0, len(text) * 0.5 + 15.0)))
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
         finally:
             with self._lock:
-                if self._proc is proc:
+                if proc is not None and self._proc is proc:
                     self._proc = None
+                self._speaking = False
+                self._finished_at = time.monotonic()
 
     def stop(self) -> None:
         with self._lock:
@@ -287,3 +489,6 @@ class WindowsSpeaker:
                 proc.terminate()
             except Exception:
                 pass
+        with self._lock:
+            self._speaking = False
+            self._finished_at = time.monotonic()

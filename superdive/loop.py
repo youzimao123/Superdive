@@ -79,6 +79,56 @@ def _screens_visually_same(before: Frame, after: Frame) -> bool:
         return before.digest == after.digest
 
 
+def _screens_meaningfully_changed(before: Frame, after: Frame,
+                                  action: dict[str, Any] | None = None) -> bool:
+    """For repeated clicks: did anything more than a tiny focus/caret blink change?
+
+    The regular loop guard is deliberately sensitive, so a hover tint or a
+    blinking caret can keep it from firing. This check uses forgiving full-screen
+    thresholds and also looks at a box around the clicked point. Real progress
+    (a dialog closing, a page changing) still counts; tiny cosmetic changes do not.
+    """
+
+    if before.digest == after.digest:
+        return False
+    try:
+        from PIL import Image, ImageChops
+
+        with Image.open(io.BytesIO(before.jpeg)) as img:
+            left_full = img.convert("L")
+        with Image.open(io.BytesIO(after.jpeg)) as img:
+            right_full = img.convert("L")
+
+        def changed(left, right, mean_limit: float, fraction_limit: float) -> bool:
+            hist = ImageChops.difference(left, right).histogram()
+            total = sum(hist)
+            if total <= 0:
+                return False
+            mean = sum(i * count for i, count in enumerate(hist)) / float(total)
+            fraction = sum(hist[16:]) / float(total)
+            return mean >= mean_limit or fraction >= fraction_limit
+
+        if changed(left_full.resize((64, 40)), right_full.resize((64, 40)), 1.2, 0.006):
+            return True
+        if action and action.get("action") in ("click", "double_click") and "x" in action and "y" in action:
+            # x/y are in the screenshot's coordinate space, which can differ from
+            # the JPEG dimensions slightly; scale them before cropping.
+            x = int(round(float(action["x"]) * left_full.width / max(1, before.width)))
+            y = int(round(float(action["y"]) * left_full.height / max(1, before.height)))
+            half_w = max(24, int(round(left_full.width * 0.08)))
+            half_h = max(18, int(round(left_full.height * 0.06)))
+            box = (max(0, x - half_w), max(0, y - half_h),
+                   min(left_full.width, x + half_w), min(left_full.height, y + half_h))
+            if box[2] > box[0] and box[3] > box[1]:
+                left_roi = left_full.crop(box).resize((32, 20))
+                right_roi = right_full.crop(box).resize((32, 20))
+                if changed(left_roi, right_roi, 2.0, 0.02):
+                    return True
+        return False
+    except Exception:
+        return before.digest != after.digest
+
+
 @dataclass
 class LoopResult:
     status: str
@@ -127,6 +177,8 @@ def run_task(
     last_observation_changed: bool | None = None
     repeated_no_change_key: str | None = None
     repeated_no_change_count = 0
+    repeated_click_key: str | None = None
+    repeated_click_count = 0
     done_guard_used = False
     failure_state: dict[str, Any] = {"counts": {}, "total": 0}
 
@@ -227,6 +279,27 @@ def run_task(
                     if note not in prior:
                         history[-1]["result"] = (prior + " " + note).strip()
                 signature = _action_signature(previous_action)
+                if signature is not None and previous_action.get("action") in ("click", "double_click"):
+                    if _screens_meaningfully_changed(frame, next_frame, previous_action):
+                        repeated_click_key = None
+                        repeated_click_count = 0
+                    else:
+                        if signature == repeated_click_key:
+                            repeated_click_count += 1
+                        else:
+                            repeated_click_key = signature
+                            repeated_click_count = 1
+                        if repeated_click_count >= 2:
+                            return LoopResult(
+                                "loop", step - 1,
+                                "连续 %d 次点击同一位置（%s, %s）后画面没有变化或变化很小，已停止以免循环。"
+                                "可能点偏了，请检查后重试。"
+                                % (repeated_click_count, previous_action.get("x"), previous_action.get("y")),
+                                history, elapsed(),
+                            )
+                else:
+                    repeated_click_key = None
+                    repeated_click_count = 0
                 if unchanged and signature is not None:
                     if signature == repeated_no_change_key:
                         repeated_no_change_count += 1

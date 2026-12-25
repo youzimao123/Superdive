@@ -1,7 +1,9 @@
 """Desktop UI regression tests. No real screen sampling, key input or API calls."""
 
+import io
 import os
 import sys
+import time
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -9,7 +11,9 @@ from unittest.mock import patch
 
 from PySide6.QtCore import QRect, Qt
 from PySide6.QtWidgets import QApplication, QDialog, QLineEdit
+from PIL import Image
 
+from superdive.capture import Frame
 from superdive.gui import SuperdiveApp
 from superdive.ui.dialogs import SettingsDialog
 from superdive.ui.main_window import MainWindow
@@ -69,7 +73,7 @@ class DesktopUiTests(unittest.TestCase):
         self.assertFalse(self.bar.mic.isHidden())
         self.client._voice_state("recognizing")
         self.assertFalse(self.window.run_button.isEnabled())
-        self.client._transcribed("明天的计划", "")
+        self.client._transcribed("明天的计划", "", self.client._voice_generation)
         self.assertTrue(self.window.run_button.isEnabled())
         self.assertEqual(self.bar.entry.text(), "明天的计划")
         self.assertFalse(self.client.session_active)
@@ -116,3 +120,119 @@ class DesktopUiTests(unittest.TestCase):
                 self.assertTrue(w.rect().contains(w.activity.geometry()))
                 w.hide()
                 w.deleteLater()
+
+    def test_failure_frame_is_saved_with_click_marker(self):
+        buffer = io.BytesIO()
+        Image.new("RGB", (320, 200), (30, 70, 120)).save(buffer, format="JPEG", quality=80)
+        frame = Frame(
+            index=1, captured_at=0.0, width=320, height=200,
+            screen_width=320, screen_height=200, cursor=(0, 0),
+            digest="failure-frame", jpeg=buffer.getvalue(),
+        )
+        self.client.current_log = self.profile / "runs" / "probe" / "steps.jsonl"
+        self.client.current_log.parent.mkdir(parents=True, exist_ok=True)
+        shot = self.client._save_failure_frame(
+            frame, {"action": "click", "x": 160, "y": 100}, "step-07",
+        )
+        self.assertIsNotNone(shot)
+        self.assertEqual(shot.name, "failure-step-07.png")
+        self.assertTrue(shot.is_file())
+        with Image.open(shot) as saved:
+            self.assertEqual(saved.size, (320, 200))
+            raw = saved.convert("RGB").tobytes()
+            red_pixels = sum(
+                1 for index in range(0, len(raw), 3)
+                if raw[index] > 200 and raw[index + 1] < 120 and raw[index + 2] < 120
+            )
+        self.assertGreater(red_pixels, 20)
+
+    def test_continuous_voice_listens_runs_and_carries_context(self):
+        from superdive.loop import LoopResult
+
+        class FakeListener:
+            instances = []
+
+            def __init__(self, *args, **kwargs):
+                self.started = False
+                self.cancelled = False
+                self.pending = []
+                FakeListener.instances.append(self)
+
+            def start(self):
+                self.started = True
+
+            def cancel(self):
+                self.cancelled = True
+
+            def poll(self):
+                out, self.pending = self.pending, []
+                return out
+
+        self.window.voice_input.setChecked(True)
+        self.client._save_voice()
+        self.window.voice_continuous.setChecked(True)
+        self.client._save_voice()
+        self.assertIn("SUPERDIVE_VOICE_CONTINUOUS=1", self.client.env_path.read_text("utf-8"))
+        self.window.editor.clear()
+        with patch("superdive.gui.ContinuousListener", FakeListener), \
+                patch("superdive.gui.transcribe_wav", side_effect=["打开记事本", "再输入你好"]), \
+                patch.object(self.client, "start_task", return_value=True) as start:
+            self.client.toggle_voice("main")
+            self.assertEqual(len(FakeListener.instances), 1)
+            self.assertTrue(FakeListener.instances[0].started)
+            self.assertEqual(self.window.voice_state, "listening")
+            self.assertEqual(self.bar.voice_status.text(), "正在聆听…")
+            self.assertFalse(self.window.run_button.isEnabled())
+            self.assertFalse(self.bar.go.isVisible())
+
+            FakeListener.instances[0].pending.append(b"wav-1")
+            self.client._poll_mic()
+            self.assertEqual(self.window.voice_state, "recognizing")
+            self.assertTrue(FakeListener.instances[0].cancelled)
+            deadline = time.monotonic() + 2
+            while not start.called and time.monotonic() < deadline:
+                self.qt.processEvents()
+                time.sleep(0.01)
+            self.assertTrue(start.called)
+            self.assertEqual(self.window.editor.toPlainText(), "打开记事本")
+            self.assertEqual(start.call_args.args[0], "打开记事本")
+            self.assertEqual(start.call_args.kwargs["display_task"], "打开记事本")
+
+            self.client.planner_mode = "qwen_realtime"
+            self.client._finish(LoopResult("done", 1, "已打开记事本"))
+            self.assertEqual(len(self.client._voice_conversation), 1)
+            self.client._resume_timer.stop()
+            self.client._resume_continuous()
+            self.assertEqual(len(FakeListener.instances), 2)
+            self.assertEqual(self.window.voice_state, "listening")
+
+            FakeListener.instances[1].pending.append(b"wav-2")
+            self.client._poll_mic()
+            deadline = time.monotonic() + 2
+            while start.call_count < 2 and time.monotonic() < deadline:
+                self.qt.processEvents()
+                time.sleep(0.01)
+            self.assertEqual(start.call_count, 2)
+            task_arg = start.call_args.args[0]
+            self.assertIn("打开记事本", task_arg)
+            self.assertIn("已打开记事本", task_arg)
+            self.assertIn("再输入你好", task_arg)
+            self.assertEqual(start.call_args.kwargs["display_task"], "再输入你好")
+            self.assertEqual(self.window.editor.toPlainText(), "再输入你好")
+
+            self.client._end_continuous()
+            self.assertEqual(self.window.voice_state, "idle")
+            self.assertFalse(self.client._continuous_active)
+
+    def test_disabling_voice_input_also_disables_continuous_mode(self):
+        self.window.voice_input.setChecked(True)
+        self.client._save_voice()
+        self.window.voice_continuous.setChecked(True)
+        self.client._save_voice()
+        self.assertTrue(self.window.voice_continuous.isEnabled())
+        self.assertIn("SUPERDIVE_VOICE_CONTINUOUS=1", self.client.env_path.read_text("utf-8"))
+
+        self.window.voice_input.setChecked(False)
+        self.assertFalse(self.window.voice_continuous.isChecked())
+        self.assertFalse(self.window.voice_continuous.isEnabled())
+        self.assertIn("SUPERDIVE_VOICE_CONTINUOUS=0", self.client.env_path.read_text("utf-8"))

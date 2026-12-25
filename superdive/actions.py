@@ -677,10 +677,29 @@ def _post_message_error(target: dict[str, Any], winerror: int | None) -> ActionE
     )
 
 
-class _WindowPointer:
-    """Send client-area mouse messages without repositioning the system pointer."""
+_CHROME_CAPTION_HIT = 2
+_CHROME_BORDER_HITS = frozenset({10, 11, 12, 13, 14, 15, 16, 17, 18})
 
-    def __init__(self, x: int, y: int, *, activate: bool = False):
+
+def _chrome_kind(hit_code: int) -> str:
+    """Map WM_NCHITTEST codes to the window chrome we can handle safely."""
+
+    if hit_code == _CHROME_CAPTION_HIT:
+        return "caption"
+    if hit_code in _CHROME_BORDER_HITS:
+        return "border"
+    return ""
+
+
+class _WindowPointer:
+    """Send client-area mouse messages without repositioning the system pointer.
+
+    A click on the title bar or a resize border is a window-manager gesture, not
+    a client click: activate the window there (double-click on the caption
+    maximizes/restores it) instead of failing with a window_chrome error.
+    """
+
+    def __init__(self, x: int, y: int, *, activate: bool = False, allow_chrome: bool = False):
         u = ctypes.WinDLL("user32", use_last_error=True)
         u.WindowFromPoint.argtypes = [wintypes.POINT]
         u.WindowFromPoint.restype = wintypes.HWND
@@ -691,24 +710,45 @@ class _WindowPointer:
         u.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
         u.PostMessageW.restype = wintypes.BOOL
         u.SetForegroundWindow.argtypes = [wintypes.HWND]
+        u.SendMessageTimeoutW.argtypes = [
+            wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM,
+            wintypes.UINT, wintypes.UINT, ctypes.POINTER(ctypes.c_size_t),
+        ]
+        u.SendMessageTimeoutW.restype = ctypes.c_ssize_t
         self.u = u
         self.hwnd = int(u.WindowFromPoint(wintypes.POINT(x, y)) or 0)
         if not self.hwnd:
             raise ActionError("没有找到目标窗口", kind="window_not_found")
         self.target = _window_details(self.hwnd)
         self.target["elevated"] = _is_process_elevated(self.target["pid"])
+        self.root = int(u.GetAncestor(self.hwnd, 2) or self.hwnd)  # GA_ROOT
+        self.non_client = False
+        self.chrome_kind = ""
         point = self.client(x, y)
         bounds = wintypes.RECT()
-        if not u.GetClientRect(self.hwnd, ctypes.byref(bounds)) or not (
-                0 <= point.x < bounds.right and 0 <= point.y < bounds.bottom):
-            raise ActionError(
-                "虚拟鼠标不支持系统标题栏和窗口边框",
-                kind="window_chrome",
-                hint="这个位置属于标题栏、边框或滚动条；请点击窗口内部的内容区域。",
-                target=self.target,
-            )
+        in_client = bool(u.GetClientRect(self.hwnd, ctypes.byref(bounds))) and (
+                0 <= point.x < bounds.right and 0 <= point.y < bounds.bottom)
+        if not in_client:
+            if not allow_chrome:
+                raise ActionError(
+                    "虚拟鼠标不支持系统标题栏和窗口边框",
+                    kind="window_chrome",
+                    hint="这个位置属于标题栏、边框或滚动条；请点击窗口内部的内容区域。",
+                    target=self.target,
+                )
+            kind = _chrome_kind(self._chrome_hit(x, y))
+            if not kind:
+                raise ActionError(
+                    "虚拟鼠标不支持标题栏按钮、滚动条或窗口边框",
+                    kind="window_chrome",
+                    hint="这个位置属于标题栏按钮、滚动条等系统控件；目前只支持标题栏空白处和边框点击来聚焦或最大化窗口。",
+                    target=self.target,
+                )
+            self.non_client = True
+            self.chrome_kind = kind
+            return
         if activate:
-            root = u.GetAncestor(self.hwnd, 2)  # GA_ROOT
+            root = self.root
             u.GetForegroundWindow.restype = wintypes.HWND
             if root and u.GetForegroundWindow() != root:
                 ctypes.set_last_error(0)
@@ -721,6 +761,42 @@ class _WindowPointer:
                         target=self.target,
                         winerror=winerror,
                     )
+
+    def _chrome_hit(self, x: int, y: int) -> int:
+        """Ask the root window what non-client part is under the screen point."""
+
+        result = ctypes.c_size_t(0)
+        lparam = ((int(y) & 0xffff) << 16) | (int(x) & 0xffff)
+        try:
+            ok = self.u.SendMessageTimeoutW(
+                self.root, 0x0084, 0, lparam, 0x0002, 120, ctypes.byref(result),
+            )  # WM_NCHITTEST, SMTO_ABORTIFHUNG
+        except Exception:
+            return 0
+        return int(result.value) if ok else 0
+
+    def _activate_chrome(self) -> None:
+        if not _activate_window(self.root):
+            raise ActionError(
+                "无法激活目标窗口，已取消标题栏点击",
+                kind="focus_failed",
+                hint="目标窗口没有拿到前台焦点；请先手动点到该窗口，再重试。",
+                target=self.target,
+            )
+
+    def chrome_click(self, count: int = 1) -> str:
+        title = str(self.target.get("title") or "目标窗口")
+        if count > 1 and self.chrome_kind == "caption":
+            self.u.IsZoomed.argtypes = [wintypes.HWND]
+            self.u.IsZoomed.restype = wintypes.BOOL
+            self.u.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+            self.u.ShowWindow.restype = wintypes.BOOL
+            maximized = bool(self.u.IsZoomed(self.root))
+            self.u.ShowWindow(self.root, 9 if maximized else 3)  # SW_RESTORE / SW_MAXIMIZE
+            self._activate_chrome()
+            return ("restored" if maximized else "maximized") + " window %r via title bar" % title
+        self._activate_chrome()
+        return "activated window %r via title bar/border (no client click sent)" % title
 
     def client(self, x, y):
         pt = wintypes.POINT(x, y)
@@ -738,8 +814,10 @@ class _WindowPointer:
             raise _post_message_error(self.target, int(ctypes.get_last_error()) or None)
 
 
-def _click(x: int, y: int, count: int = 1) -> None:
-    target = _WindowPointer(x, y, activate=True)
+def _click(x: int, y: int, count: int = 1) -> str | None:
+    target = _WindowPointer(x, y, activate=True, allow_chrome=True)
+    if getattr(target, "non_client", False) is True:
+        return target.chrome_click(count)
     target.send(0x0200, x, y)
     for i in range(count):
         target.send(0x0203 if i else 0x0201, x, y, 1)
@@ -747,6 +825,7 @@ def _click(x: int, y: int, count: int = 1) -> None:
         target.send(0x0202, x, y)
         if count > 1:
             time.sleep(0.07)
+    return None
 
 
 def _drag(x1: int, y1: int, x2: int, y2: int) -> None:
@@ -827,7 +906,9 @@ class WindowsExecutor:
             raise ActionError("done actions do not execute")
         if name in ("click", "double_click"):
             x, y = scale_point(action["x"], action["y"], frame)
-            _click(x, y, count=2 if name == "double_click" else 1)
+            outcome = _click(x, y, count=2 if name == "double_click" else 1)
+            if outcome:
+                return outcome
             return "clicked screen (%d, %d)%s" % (x, y, " twice" if name == "double_click" else "")
         if name == "move":
             x, y = scale_point(action["x"], action["y"], frame)

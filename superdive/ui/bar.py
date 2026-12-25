@@ -168,15 +168,16 @@ class TopBar(QWidget):
         self.go.setIcon(icon("eye" if preview else "up", WHITE, 21))
 
     def set_voice(self, enabled, state):
-        self.voice_status.setText({"recording": "正在录音…", "recognizing": "识别中…"}.get(state, ""))
+        self.voice_status.setText({"recording": "正在录音…", "recognizing": "识别中…",
+                                   "listening": "正在聆听…"}.get(state, ""))
         self.voice_status.setVisible(state != "idle")
         self.mic.setVisible(enabled)
         self.mic.setEnabled(state != "recognizing")
         self.go.setVisible(state == "idle")
-        recording = state == "recording"
-        self.mic.setToolTip("停止录音" if recording else "语音输入")
+        active = state in ("recording", "listening")
+        self.mic.setToolTip({"recording": "停止录音", "listening": "结束连续对话"}.get(state, "语音输入"))
         self.mic.setAccessibleName(self.mic.toolTip())
-        tint(self.mic, "danger" if recording else "ink", "stop" if recording else "mic",
+        tint(self.mic, "danger" if active else "ink", "stop" if active else "mic",
              size=19, radius=18, pad=0)
 
     def _tick(self):

@@ -12,7 +12,9 @@ import httpx
 
 from superdive.voice import (
     ASR_MODEL,
+    ContinuousListener,
     MicrophoneRecorder,
+    UtteranceSegmenter,
     VoiceError,
     _asr_url,
     _pcm_to_wav,
@@ -165,6 +167,90 @@ class RecorderTests(unittest.TestCase):
             recorder.cancel()
             self.assertFalse(recorder.recording)
             self.assertTrue(streams[-1].closed)
+
+
+def _frame(value: int = 0) -> bytes:
+    from array import array
+
+    return array("h", [value] * 320).tobytes()
+
+
+class UtteranceSegmenterTests(unittest.TestCase):
+    def test_speech_and_pause_produces_one_utterance_with_preroll(self):
+        segmenter = UtteranceSegmenter()
+        silence, speech = _frame(0), _frame(1200)
+        out = []
+        for _ in range(20):
+            out += segmenter.push(silence)
+        for _ in range(40):
+            out += segmenter.push(speech)
+        self.assertEqual(out, [])
+        for _ in range(39):
+            out += segmenter.push(silence)
+        self.assertEqual(out, [])
+        out += segmenter.push(silence)
+        self.assertEqual(len(out), 1)
+        frames = len(out[0]) // UtteranceSegmenter.FRAME_BYTES
+        self.assertGreaterEqual(frames, 48)
+        self.assertLessEqual(frames, 100)
+        for _ in range(12):
+            out += segmenter.push(silence)
+        self.assertEqual(len(out), 1)
+
+    def test_short_click_is_ignored_and_flush_returns_active_speech(self):
+        segmenter = UtteranceSegmenter()
+        self.assertEqual(segmenter.push(_frame(1500)), [])
+        for _ in range(45):
+            self.assertEqual(segmenter.push(_frame(0)), [])
+        for _ in range(20):
+            self.assertEqual(segmenter.push(_frame(1200)), [])
+        flushed = segmenter.flush()
+        self.assertEqual(len(flushed), 1)
+        self.assertGreater(len(flushed[0]), UtteranceSegmenter.FRAME_BYTES * 20)
+
+
+class ContinuousListenerTests(unittest.TestCase):
+    class FakeStream:
+        def __init__(self, **kwargs):
+            self.callback = kwargs["callback"]
+            self.kwargs = kwargs
+            self.started = self.stopped = self.closed = False
+
+        def start(self):
+            self.started = True
+
+        def stop(self):
+            self.stopped = True
+
+        def close(self):
+            self.closed = True
+
+    def test_callback_segments_wav_clips_and_cancel_clears_them(self):
+        streams = []
+
+        def make_stream(**kwargs):
+            stream = self.FakeStream(**kwargs)
+            streams.append(stream)
+            return stream
+
+        fake_sd = types.SimpleNamespace(InputStream=make_stream)
+        with patch.dict(sys.modules, {"sounddevice": fake_sd}):
+            listener = ContinuousListener()
+            listener.start()
+            stream = streams[0]
+            self.assertTrue(stream.started)
+            pcm = (_frame(0) * 20) + (_frame(1200) * 40) + (_frame(0) * 40)
+            stream.callback(pcm, len(pcm) // 2, None, None)
+            clips = listener.poll()
+            self.assertEqual(len(clips), 1)
+            with wave.open(io.BytesIO(clips[0]), "rb") as handle:
+                self.assertEqual(handle.getnchannels(), 1)
+                self.assertEqual(handle.getframerate(), 16000)
+                self.assertGreaterEqual(handle.getnframes(), 48 * 320)
+            self.assertEqual(listener.poll(), [])
+            listener.cancel()
+            self.assertTrue(stream.stopped)
+            self.assertTrue(stream.closed)
 
 
 if __name__ == "__main__":

@@ -218,5 +218,78 @@ class ThinkingToggleTests(unittest.TestCase):
         self.assertIn("Chat Completions", str(ctx.exception))
 
 
+class OutputBudgetTests(unittest.TestCase):
+    def test_default_output_budget_and_env_override(self):
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("SUPERDIVE_MAX_TOKENS", None)
+            planner = OpenAICompatiblePlanner(
+                base_url="https://example.invalid/v1", model="mock-vision", api_key="test", stream=False,
+            )
+            self.assertEqual(planner.max_tokens, 16384)
+            self.assertEqual(
+                planner._body("task", make_frame(), [], True, stream=False)["max_tokens"], 16384,
+            )
+        with patch.dict(os.environ, {"SUPERDIVE_MAX_TOKENS": "4096"}):
+            planner = OpenAICompatiblePlanner(
+                base_url="https://example.invalid/v1", model="mock-vision", api_key="test", stream=False,
+            )
+            self.assertEqual(planner.max_tokens, 4096)
+        with patch.dict(os.environ, {"SUPERDIVE_MAX_TOKENS": "not-a-number"}):
+            planner = OpenAICompatiblePlanner(
+                base_url="https://example.invalid/v1", model="mock-vision", api_key="test", stream=False,
+            )
+            self.assertEqual(planner.max_tokens, 16384)
+        planner = OpenAICompatiblePlanner(
+            base_url="https://example.invalid/v1", model="mock-vision", api_key="test",
+            stream=False, max_tokens=777,
+        )
+        self.assertEqual(planner.max_tokens, 777)
+
+    def test_truncated_stream_explains_length_limit(self):
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                return
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                self.rfile.read(length)
+                self.close_connection = True
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                self.end_headers()
+                chunks = [
+                    {"choices": [{"index": 0, "delta": {
+                        "content": '{"thought":"write long text","action":"type","text":"股票分析报告\\n\\n一、公司概况'}}]},
+                    {"choices": [{"index": 0, "delta": {"content": "仍在继续"}, "finish_reason": "length"}]},
+                ]
+                for chunk in chunks:
+                    self.wfile.write(("data: " + json.dumps(chunk, ensure_ascii=False) + "\n\n").encode("utf-8"))
+                    self.wfile.flush()
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        planner = None
+        try:
+            planner = OpenAICompatiblePlanner(
+                base_url="http://127.0.0.1:%d/v1" % server.server_address[1],
+                model="mock-vision", api_key="test", stream=True, timeout=5.0, max_tokens=260,
+            )
+            with self.assertRaises(PlannerError) as ctx:
+                planner.plan("写长文", make_frame(), [], dry_run=False)
+            message = str(ctx.exception)
+            self.assertIn("输出预算", message)
+            self.assertIn("SUPERDIVE_MAX_TOKENS", message)
+            self.assertIn("260", message)
+        finally:
+            if planner is not None:
+                planner.close()
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
+
+
 if __name__ == "__main__":
     unittest.main()

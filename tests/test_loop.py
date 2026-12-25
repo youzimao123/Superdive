@@ -9,7 +9,7 @@ from PIL import Image
 
 from superdive.actions import ActionError
 from superdive.capture import Frame
-from superdive.loop import _screens_visually_same, run_task
+from superdive.loop import _screens_meaningfully_changed, _screens_visually_same, run_task
 
 
 def make_frame(index: int) -> Frame:
@@ -231,6 +231,45 @@ class LoopTests(unittest.TestCase):
         self.assertEqual(result.status, "max_steps")
         self.assertEqual(result.steps, 3)
         self.assertEqual(executor.calls, ["click", "click", "click"])
+
+    def test_repeated_click_stops_when_only_a_tiny_blink_changes(self):
+        def frame(image, digest):
+            buffer = io.BytesIO()
+            image.save(buffer, format="JPEG", quality=80)
+            return Frame(index=1, captured_at=0.0, width=320, height=200,
+                         screen_width=320, screen_height=200, cursor=(0, 0),
+                         digest=digest, jpeg=buffer.getvalue())
+
+        action = {"action": "click", "x": 160, "y": 100}
+        base = Image.new("RGB", (320, 200), (28, 70, 120))
+        blink = base.copy()
+        blink.paste((235, 235, 235), (4, 4, 16, 12))
+        real = base.copy()
+        real.paste((240, 240, 240), (110, 70, 210, 130))
+        first, tiny, big = frame(base, "first"), frame(blink, "blink"), frame(real, "real")
+        self.assertFalse(_screens_visually_same(first, tiny))
+        self.assertFalse(_screens_meaningfully_changed(first, tiny, action))
+        self.assertTrue(_screens_meaningfully_changed(first, big, action))
+
+        class ListSampler:
+            def __init__(self, frames):
+                self.frames = list(frames)
+                self.position = 0
+                self.last_error = None
+
+            def latest(self, after_seq=None, timeout=5.0, not_before=None):
+                index = min(self.position, len(self.frames) - 1)
+                self.position += 1
+                return self.frames[index]
+
+        planner = ScriptedPlanner([action, action, action, {"action": "done", "summary": "never"}])
+        executor = FakeExecutor()
+        result = run_task("task", planner, ListSampler([first, tiny, tiny, tiny]),
+                          executor=executor, dry_run=False, max_steps=5, settle_seconds=0.0)
+        self.assertEqual(result.status, "loop")
+        self.assertEqual(result.steps, 2)
+        self.assertEqual(executor.calls, ["click", "click"])
+        self.assertIn("可能点偏了", result.message)
 
     def test_done_is_rejected_once_when_last_action_left_screen_unchanged(self):
         planner = ScriptedPlanner([

@@ -3,25 +3,27 @@
 > 一个 Windows 优先的开源「准实时桌面 computer-use 智能体」实验项目。
 > 目标：做出接近 OpenAI Skydive 体验的开源替代——持续看屏、随时接收指令、边看边操作。
 >
-> **v0.5.1** 使用 Qt 重做主窗口、悬浮条、模型设置和授权弹窗。两处共用任务草稿，支持离线演示、OpenAI 兼容视觉模型和千问实时。AI 光标改为黑色圆角箭头，鼠标动作直接发送给目标窗口，键盘仍使用系统输入。v0.5.1 增加失败诊断与早停：权限不足/窗口拒绝会给出可操作提示，同类失败重复出现或连续失败过多时自动停止；每一步日志带目标窗口、错误码和 WinError，运行目录另有 `run.json` 记录任务、模型、预览模式和版本。
+> **v0.5.4** 修掉“想点标题栏就被提前停掉”的问题：标题栏/边框上的单击会把被操作窗口激活到前面，双击标题栏最大化/还原；标题栏按钮和滚动条仍保留原限制。同一个位置连续两次点击后画面只有很小变化会停止并提示“可能点偏了”，失败时保存带红圈点击位置的截图。v0.5.3 修复长文任务：Chat 模型单次输出预算从 260 提到 16,384 token，按 DeepSeek 的中文用词约可容纳 1 万字；超过预算时会直接说明“回复太长被截断”，并提示调大 `SUPERDIVE_MAX_TOKENS` 或拆段。v0.5.2 增加「连续对话」：点一次麦克风后持续聆听，停顿约 0.8 秒自动断句、识别并自动执行；这一轮完成后自动继续听下一句，后续指令会带上前几轮的结果。v0.5.1 使用 Qt 重做主窗口、悬浮条、模型设置和授权弹窗。两处共用任务草稿，支持离线演示、OpenAI 兼容视觉模型和千问实时。AI 光标改为黑色圆角箭头，鼠标动作直接发送给目标窗口，键盘仍使用系统输入。v0.5.1 增加失败诊断与早停：权限不足/窗口拒绝会给出可操作提示，同类失败重复出现或连续失败过多时自动停止；每一步日志带目标窗口、错误码和 WinError，运行目录另有 `run.json` 记录任务、模型、预览模式和版本。
 
 ## 现在能做什么
 
 - **持续采样**：后台线程按 `--fps`（默认 2 帧/秒）截取主屏，只保留最新一帧，模型思考时画面也在持续更新。
-- **规划**：把任务、最新截图（JPEG）、鼠标位置和最近动作历史发给任意 **OpenAI 兼容的视觉模型**（Chat Completions + `image_url`）。默认 `stream:true`：SSE 流式读取、动作 JSON 一完整就先返回、不等 `[DONE]`；端点不支持流式时本次自动回退非流式，后续记住该端点。HTTP 连接跨步骤复用（减少重复 TLS/连接建立）。可用 `SUPERDIVE_STREAM=0` 关闭流式做 A/B。默认历史 4 条、`max_tokens=260`，prompt 要求更短 thought / 摘要与更短 wait。
+- **规划**：把任务、最新截图（JPEG）、鼠标位置和最近动作历史发给任意 **OpenAI 兼容的视觉模型**（Chat Completions + `image_url`）。默认 `stream:true`：SSE 流式读取、动作 JSON 一完整就先返回、不等 `[DONE]`；端点不支持流式时本次自动回退非流式，后续记住该端点。HTTP 连接跨步骤复用（减少重复 TLS/连接建立）。可用 `SUPERDIVE_STREAM=0` 关闭流式做 A/B。默认历史 4 条；Chat 单次输出预算默认 `max_tokens=16384`（约可容纳 1 万字中文，可在 `.env` 用 `SUPERDIVE_MAX_TOKENS` 覆盖），prompt 仍要求短 thought / 摘要与短 wait。
 - **千问实时模式（v0.3.2，实验性）**：模型设置里选「千问实时」，填百炼 API Key、地域和模型名；业务空间 ID 可选，填写后走业务空间专属 WebSocket，不填写会按 SDK 的提示回退共享网关。DashScope SDK 建立一条 WebSocket，文本任务作为 `input_text` 消息，屏幕帧每步压成 ≤1280 宽、≤256KB base64 的 JPEG 发送；模型调用 `computer_action` 返回一步动作，执行结果以 `function_call_output` 回传后在同一会话继续。输出只请求 `text`，手动模式关闭 VAD。真机验证的协议细节：① 每步发图前都要一条 100ms 静音 PCM（不是只在会话开头）；② 模型给的是 **0–1000 归一化坐标**，planner 再换回原帧像素；③ 单 WebSocket 会话第 9 轮会报 `Turn queue overflow: capacity=8`，所以每 8 轮主动换新会话，并携带最近 6 步执行摘要继续；④ 模型偶尔回裸 JSON 而非工具调用，能解析出合法 action 就接受并把结果下轮以文本回传，否则报错；⑤ 模型偶尔把点击写成 `"x": 305, 194}`（漏 `"y"` 键），v0.3.1 对这类 `x/from_x/to_x` 的紧凑坐标对做定向修复并补回 y 键；⑥ v0.3.2 在本地修复后仍无效（坏 JSON/缺 call_id/散文回复）时，在同一会话里自动让模型重发一次（用 `function_call_output` 回错误或发纠正消息），只重试一次；多动作或服务端错误不重试；⑦ v0.3.5 坐标超出 0–1000 时不直接终止，而是把原参数和“必须用 0–1000 归一化坐标、不能用图片像素”的提示一起回给模型，让它在同一会话重发一次；仍越界才报错，错误信息会带原始参数。没有麦克风。
-- **DeepSeek / 火山方舟兼容**：`deepseek-flash`、豆包视觉模型都默认开启思考模式，会先输出 `reasoning_content`（同样算 `max_tokens`），很容易把 260 token 吃光，导致“流式响应没有返回任何文本”或 JSON 只返回半截。v0.2.3/v0.2.6 对 `api.deepseek.com` 和 `ark.*.volces.com` 自动附加 `thinking: {"type":"disabled"}`；其他 OpenAI 兼容端点不会收到这个额外字段。想恢复思考模式可在 `.env` 设 `SUPERDIVE_THINKING=default`，此时这两个官方端点的 `max_tokens` 会自动提高到至少 2048（留出 reasoning_content + JSON 的额度）；第三方 DeepSeek 代理可设 `SUPERDIVE_THINKING=disabled`。
+- **DeepSeek / 火山方舟兼容**：`deepseek-flash`、豆包视觉模型都默认开启思考模式，会先输出 `reasoning_content`（同样算 `max_tokens`）；在早期 260 token 预算下很容易把输出吃光，导致“流式响应没有返回任何文本”或 JSON 只返回半截。v0.2.3/v0.2.6 对 `api.deepseek.com` 和 `ark.*.volces.com` 自动附加 `thinking: {"type":"disabled"}`；其他 OpenAI 兼容端点不会收到这个额外字段。v0.5.3 起单次输出预算默认 16384 token，通常足够容纳 1 万字中文和 JSON 包装；想恢复思考模式可在 `.env` 设 `SUPERDIVE_THINKING=default`（此时至少 2048 token）；第三方 DeepSeek 代理可设 `SUPERDIVE_THINKING=disabled`。
 - **火山方舟 / 豆包怎么填**：Base URL 必须是 **`https://ark.cn-beijing.volces.com/api/v3`**（不是 `https://console.volcengine.com/v1`，那是网页控制台，会 302 重定向到登录页/HTML）。模型名填方舟控制台「在线推理 / 模型列表」里**已开通**的视觉对话模型 ID，例如 `doubao-seed-2-2-turbo-261215` 或 `doubao-seed-evolving`（以账号实际开通为准；仅出现在 `/models` 目录不代表已开通，未开通会报 `ModelNotOpen`）。**`Doubao-Seed-Realtime-1.0` 是实时音视频 WebSocket 模型，不是 Chat Completions 型号；Chat 模式不能填它，v0.3.0 的实时模式接的是千问 Realtime，不是豆包 Realtime**；v0.2.6 的设置表单和 planner 会直接给出这个提示。
 - **动作后 UI 稳定窗**：真实执行一个动作后，下一张给模型的截图必须是在动作结束约 0.45 秒之后才拍的。DeepSeek 每步只需约 1 秒；若不等待，下一帧可能还是开始菜单正在展开/收起的画面，模型会以为菜单没开又按 Win，形成无限循环（v0.2.4 的核心修复）。`wait` 动作后只额外等 0.05 秒，`move` 不额外等。
 - **画面变化检测 + 循环保护（v0.3.3）**：每次有新截图后先与上一帧比较（JPEG 摘要不同时用 64×40 灰度缩略图：平均差 ≥0.6 或 ≥0.2% 像素差 ≥16 视为变化，忽略时钟等小噪声），把 `[observation after previous action: screen changed/unchanged]` 追加进上一步结果供模型参考。若相同状态改变动作（click/double_click/type/key/launch/scroll/drag）连续 2 次执行后画面都不变，立即以 `loop` 状态停止（CLI 退出 1，GUI 显示错误），避免反复点无效位置。若最后一步是状态改变动作且画面没变，模型第一次 `done` 会被拒一次，要求它先 wait/检查；再次 `done` 才接受。`wait`/`move` 不触发循环保护。
 - **实时请求可打断（v0.3.4）**：`run_task` 把 `stop_event` 绑给实时 planner；后台监听线程在停止时调用 `response.cancel`。若服务端还没发 `response.created`，先记下“取消请求”，等 `response.created` 到达后立刻发 cancel（避免服务报“Cannot cancel response before response.created”），随后 `response.canceled` / `response.done(status=cancelled)` 结束等待；循环识别到停止事件后返回“已急停”，不再报成模型失败。**仅实时模式支持立即取消；Chat 模式仍等当前 HTTP 调用返回**。真实测试：`response.created` 后按停止，0.11s 退出；较早按停止则等 `response.created` 到达再取消，约 1.8s。
-- **可选语音（v0.4.0，默认关闭）**：主窗口新增「语音输入」「结果播报」两个开关，勾选后主窗口任务框和悬浮条出现语音按钮。语音输入只在点击后录默认麦克风（最长 20 秒，再点一次结束），音频用 `qwen3-asr-flash`（复用百炼 API Key/业务空间/地域）转文字填入任务框，先确认或编辑再开始，不会识别完直接执行。播报用 Windows 自带中文语音（SAPI），在任务完成/出错时读出结果。开关即时写入 `.env` 的 `SUPERDIVE_VOICE_INPUT` / `SUPERDIVE_VOICE_OUTPUT`；实时会话本身仍不接收麦克风音频。
+- **可选语音（v0.4.0；v0.5.2 增加连续对话，默认关闭）**：主窗口「语音输入」打开后，主窗口和悬浮条出现麦克风按钮。普通模式点一下录一句（最长 20 秒，再点一次结束），音频用 `qwen3-asr-flash`（复用百炼 API Key/业务空间/地域）转文字填入任务框，先确认再开始；「结果播报」用 Windows 自带中文语音（SAPI）在任务完成/出错时读出结果。三个开关即时写入 `.env` 的 `SUPERDIVE_VOICE_INPUT` / `SUPERDIVE_VOICE_CONTINUOUS` / `SUPERDIVE_VOICE_OUTPUT`；实时规划会话本身仍不接收麦克风音频。
+- **连续对话（v0.5.2）**：同时打开「语音输入」和「连续对话」后，点一次麦克风持续聆听；停顿约 0.8 秒自动断句、识别并作为下一句自动执行，每轮结束后约 1.4 秒自动继续听，后续指令会带上前 4 轮的用户话和结果摘要。任务运行时不收音（听完→执行→再听，半双工轮次），所以不会边说边做，也不会把执行中的模型回复或播报误当新指令；如果打开「结果播报」，会等播报结束并安静约 0.35 秒后再继续听。再点麦克风结束连续对话；点停止、连按两次 Esc 或结果页「新任务」也会结束本次对话。若开始时有已填写草稿，点麦克风会先执行草稿，完成后自动继续听。语音仍走本地断句 + 百炼整句 ASR，不把音频送进实时规划会话。
 - **动作**：模型每次返回一个 JSON 动作，支持 `click`、`double_click`、`move`、`type`、`key`、`launch`、`scroll`、`drag`、`wait`、`done`。`launch` 按开始菜单 `.lnk` 名称直接启动已安装软件（比如 `{"action":"launch","app":"WPS Office"}`），不再让模型去猜任务栏小图标。
 - **launch 会切前台**：启动前记录所有可见顶层窗口；`os.startfile` 后等待新出现的主窗口（若应用已在运行，则按应用名字匹配已有窗口标题），最多约 5 秒，然后用 `AttachThreadInput` + `SetForegroundWindow` + TOPMOST→NOTOPMOST 等方式激活并置前，返回 `focused window '…'`。v0.2.5 前只是启动，豆包窗口会停在 Edge 后面，模型看到并点击的其实是浏览器，于是“鼠标乱动”。
 - **坐标换算**：模型在缩略截图坐标里写坐标，执行时按比例换算到真实主屏（已处理 DPI 缩放）。
 - **安全默认**：CLI 不加 `--live` 时只做**一步预览**，不会动鼠标键盘；`--live` 会先要你输入 `yes` 确认。GUI 则是一次性授权后默认直接执行，`只预览，不操作` 保留为可选模式。
 - **急停**：live 时连按两次 **Esc** 立即停；也有 `--max-steps`、`--max-seconds` 上限。
 - **失败可解释 + 早停（v0.5.1）**：执行器失败现在带 `kind` / `hint` / 目标窗口（标题、类名、PID、进程名、是否管理员）/ `WinError`。窗口消息被拒时，如果目标进程是管理员权限，会明确提示“请以管理员身份启动 Superdive 后重试，或关闭该程序的提权进程”，不再只说“目标窗口拒绝虚拟鼠标消息”。同类失败重复 2 次（成功的 `wait` / `move` 不算进展），或自上次成功改变状态的动作后累计失败 4 次，就返回 `stalled` 提前停止；界面显示“连续失败，已停止”和建议。无效动作重复 2 次也会提前停止。
+- **标题栏/边框点击与防误点（v0.5.4）**：`click` / `double_click` 落在被操作窗口的标题栏或可调整边框时不再报错：单击把该窗口激活到前面，双击标题栏最大化/还原；标题栏按钮（最小化/最大化/关闭）和滚动条仍保留原限制，会给出明确错误。相同位置的点击连续出现两次、但画面只有焦点框或光标闪烁之类的小变化时，也会按“可能点偏了”停止，不再一直空点。失败时会在运行目录保存 `failure-*.png`，用红圈标出尝试点击的位置；步骤日志里会写 `failure_screenshot` 文件名。
 - **日志与计时**：每一步的动作、结果、截图尺寸、`model_seconds` / `step_seconds` / 流式 timing 写进 `runs/<时间>-毫秒/steps.jsonl`；失败步骤还包含 `error_details`（`kind`、`hint`、`target`、`winerror`）；运行目录的 `run.json` 记录任务、模型、预览模式、开始时间和版本。主窗口运行记录每步末尾显示 `[5.2s]`。截图默认不存盘，`--keep-frames` 才保存 JPEG。
 - **离线可测**：自带 `mock` 规划器和本地 mock HTTP 服务，不填 API Key 也能验证整条链路。
 - **主窗口**。点击任务示例填入草稿，可继续编辑。按 `Ctrl+Enter` 提交。切到「运行记录」可查看当前步骤并打开日志文件夹。
@@ -44,6 +46,7 @@
 - 点击任务框左下角的模型名或右上角的设置图标，选择「兼容接口」「千问实时」或「离线演示」。
 - 悬浮条的箭头按钮提交任务，展开图标打开主窗口。「仅预览 · 未执行」表示尚未操作电脑，点击「执行任务」会重新开始规划和执行。
 - **快捷键与托盘**：按 `Ctrl+Shift+Space`（被占用时自动退到 `Ctrl+Alt+Space`，实际组合显示在菜单里）可从任何应用唤起顶部小框并聚焦输入框；托盘菜单同样能打开主窗口、唤起小框、重置授权和退出。
+- **连续对话怎么用**：勾选主窗口左下角「语音输入」和「连续对话」，点麦克风后直接说话。顶部条会显示「正在聆听…」；说完一句会自动执行，完成后自动继续听下一句，可以直接说「再……」「换成……」。想结束就再点一下麦克风（图标会变成停止方块）。只想把语音转成文字、先确认再执行时，不要开「连续对话」。
 - **更大的运行额度**：GUI 一次运行上限 **60 步 / 15 分钟**（之前是 12 步 / 2 分钟）；CLI 默认 **50 步 / 600 秒**。同时截图宽度从 1280 提到 **1920**，任务栏小图标看得更清楚。
 - 一次性授权框（或第一次的窗口）关闭之后，Superdive 会等约 0.7 秒让界面彻底刷新消失，再截第一帧——避免模型把 Superdive 自己的弹窗当成操作障碍。
 - 点击主窗口右上角的 × 收起窗口。彻底退出请用悬浮条「⋯」或托盘菜单。
@@ -55,7 +58,7 @@
 ### 用 Python 直接运行（开发用）
 
 ```powershell
-cd D:\Superdive
+cd D:\path\to\Superdive
 
 # 窗口界面（开发态）
 .\.venv\Scripts\python.exe -m superdive.gui
@@ -123,7 +126,7 @@ SUPERDIVE_REALTIME_API_KEY=sk-你的百炼Key
 
 当前限制：
 
-- 模型实时会话只用**文字输入**、只请求 `text`；v0.4.0 的语音是本地录音→ASR→文字填入任务框，不把麦克风音频送进实时会话。每步发图前都发 100ms 静音 PCM，仅为了满足 WebSocket 服务要求的「每次发图前都有 `input_audio_buffer.append`」协议前置，不采集麦克风。
+- 模型实时会话只用**文字输入**、只请求 `text`；语音（含 v0.5.2 连续对话）始终走独立的本地断句 + ASR 通道，不把麦克风音频送进实时会话。每步发图前都发 100ms 静音 PCM，仅为了满足 WebSocket 服务要求的「每次发图前都有 `input_audio_buffer.append`」协议前置，不采集麦克风。
 - 每步仍要等模型决定动作和 UI 稳定窗；这不是官方的“边说边写”，真正的连续推流/流式多动作还没做。实测一轮任务里首步 2.9–3.5s，后续步骤约 0.8–1.5s（模型调用），比 Chat 模式快，但没达到零等待。
 - 真实百炼已跑通 `打开豆包发你好`：5 步、12.4s，动作是 launch 豆包 → 点输入框 → 输入“你好” → 点发送 → done；结束后另截屏确认豆包收到了“你好”并回复。模型在发送按钮后 0.45 秒的截图上还没看到跳转就报了 done，所以实时提示里补了“没看到发送结果先 wait 再确认”；本次实际消息已发出。长任务和更多应用还需要测试集验证。
 - 单会话硬上限实测为 8 轮；planner 第 9 轮前主动换会话并带最近 6 步摘要（已验证连续 11 轮 wait 能完成）。换会话会丢失 6 步之前的细节；这是实测后的规避方案，不是官方保证。
@@ -202,7 +205,7 @@ SUPERDIVE_REALTIME_API_KEY=sk-你的百炼Key
 - 离线 mock live：`wait → done` 两步循环，日志与退出码正常。
 - HTTP 路径：本地 mock 模型收到两次带 `image_url` 的请求，模型回复被解析并执行到 `done`。
 - 真实输入自测：SendInput 点击自测窗口按钮成功；Unicode 输入 `hello Superdive 你好` 成功；`Ctrl+A` 全选后替换为 `hotkey works 快捷键正常` 成功。
-- v0.5.0 的 67 项单元测试通过，含 6 项新增界面回归测试；v0.5.1 新增 4 项失败诊断/早停单测后共 72 项全部通过，ruff 与 Qt GUI 冒烟也通过。
+- v0.5.0 的 67 项单元测试通过，含 6 项新增界面回归测试；v0.5.1 新增 4 项失败诊断/早停单测后共 72 项全部通过；v0.5.2 新增 5 项断句/连续对话单测后共 77 项全部通过；v0.5.3 新增 2 项输出预算/截断提示单测后共 79 项全部通过；v0.5.4 新增 4 项标题栏点击、重复空点早停与失败截图单测后共 83 项全部通过，ruff 与 Qt GUI 冒烟也通过。
 - 静态检查（v0.4.1 起）：`.venv\Scripts\python.exe -m ruff check superdive tests tools` 全部通过；`pyproject.toml` 定义 E4/E7/E9/F 基础规则，`.[dev]` 可选安装 ruff。
 - 真实模型单步预览：当前配置的 `gpt-6.1-terra` 对「打开WPS」返回 `{"action":"launch","app":"WPS Office"}`；本机开始菜单解析出 `WPS Office.lnk`。
 - M2 真实延迟探针（2026-12-24，`tools/latency_probe.py`，任务「打开浏览器并搜索 deep seek」，DRY-RUN，每次仅 1 次采样）：1920 宽流式 5.36s vs 非流式 5.72s；1280 宽流式 6.53s vs 非流式 5.17s；流式 `ttfb_seconds` 约 5.16s，首 token 几乎等于整段完成。另测 `gpt-5.6-terra` 流式 5.03s、`gpt-6.1-sol` 5.51s。结论：**该端点主要是约 5 秒的首 token 等待，降分辨率或换同端点模型都没显著变快**；保留 1920 宽以维持图标识别准确度，流式仅作兼容与小幅收益。
@@ -215,8 +218,11 @@ SUPERDIVE_REALTIME_API_KEY=sk-你的百炼Key
 - v0.3.0 真实端到端（CLI live，`runs/20261224-163216`）：任务「打开豆包发你好」5 步、12.4s：launch 豆包 → click (1063.68,938.4) → type 你好 → click (1380.48,979.2) → done；另截屏 `runs/state-after-live-success.jpg` 确认豆包中出现用户消息“你好”和回复“你好！有什么可以帮你的？”。成功前一次试跑（`runs/20261224-163025`）因错误地把归一化坐标当像素，点中任务栏误开 QQ，且连续 4 次重复点同一关闭位置，最终第 9 轮触发 `Turn queue overflow: capacity=8`；这是本轮发现并修复的问题。
 - v0.3.0 协议探针：真实服务要求**每次** `input_image_buffer.append` 前都有 `input_audio_buffer.append`，否则第二轮回 `Error append image before append audio`。已改为每步发 100ms 静音 PCM；未采集麦克风。真实 wait-only 会话第 9 轮必现 `Turn queue overflow: capacity=8`；加入 8 轮轮换 + 历史摘要后，真实 11 轮 wait→done 任务完成（轮换时 `_turns_in_session` 从 8 重置为 1）。
 - v0.3.3 真实复测（`runs/20261224-172152`，CLI live，任务「打开豆包发你好」）：7 步、20.0s；launch 豆包 → 点输入框 → 输入“你好” → press enter → wait 0.5s → wait 0.8s → 确认回复后 done；最终截图 `runs/20261224-172152/step-07.jpg` 看到新一条用户“你好”和豆包回复。循环保护/结果验证没有误伤正常任务；此轮模型主动等待并确认，未实际触发 done 守卫的拒绝分支（拒绝与重试路径由单测覆盖）。
-- 专属网关验证（2026-12-24）：填入 `SUPERDIVE_REALTIME_WORKSPACE=ws-kzligv91j0lljxha` 后实际 WebSocket 地址是 `wss://ws-kzligv91j0lljxha.cn-beijing.maas.aliyuncs.com/api-ws/v1/realtime?model=qwen3.8-omni-flash-realtime`；关闭自动轮换（`max_turns_per_session=20`）后，第 1–8 轮 `wait` 正常，第 9 轮同样报 `Turn queue overflow: capacity=8`。**专属网关不能消除 8 轮上限，自动轮换保留**；Workspace ID 配置有效，会使用专属网关，但长任务仍以最近 6 步摘要续接。
+- 专属网关验证（2026-12-24）：填入 `SUPERDIVE_REALTIME_WORKSPACE=ws-你的业务空间ID` 后实际 WebSocket 地址是 `wss://ws-你的业务空间ID.cn-beijing.maas.aliyuncs.com/api-ws/v1/realtime?model=qwen3.8-omni-flash-realtime`；关闭自动轮换（`max_turns_per_session=20`）后，第 1–8 轮 `wait` 正常，第 9 轮同样报 `Turn queue overflow: capacity=8`。**专属网关不能消除 8 轮上限，自动轮换保留**；Workspace ID 配置有效，会使用专属网关，但长任务仍以最近 6 步摘要续接。
 - v0.3.4 真实取消：用真实千问实时会话在模型响应生成中按停止，`stop_event` 触发 `response.cancel` 后 **0.11s** 退出，planner 报“已取消当前模型响应”，`run_task` 在停止事件下记为 `stopped`；较早按停止（尚未收到 `response.created`）时不再触发服务端 `Cannot cancel response before response.created`，会在 `response.created` 到达后取消并约 1.8s 退出。
+- v0.5.4 标题栏/空点早停/失败截图：`_WindowPointer` 通过 `WM_NCHITTEST` 识别标题栏空白处和可调整边框（不含标题栏按钮与滚动条）；单击激活，双击标题栏最大化/还原。临时 Tk 窗口实测标题栏命中 `caption`、单击激活正常、双击进入最大化；真实截图里的旧错误不再出现。另加重复点击容错守卫（焦点闪烁不再清零次数）和带红圈的 `failure-*.png`，83 项单测、ruff、GUI 冒烟通过。
+- v0.5.3 长文输出预算：Chat 单次 `max_tokens` 默认从 260 提到 16384，并支持 `.env` 的 `SUPERDIVE_MAX_TOKENS` 覆盖；本机 `deepseek-flash` 接受该上限，实测能返回 538 字/387 token 且 `finish_reason=stop`（旧上限 260 会截断）。当 `finish_reason=length/max_tokens` 且动作 JSON 没写完时，直接提示“回复太长被截断，可拆段或调大 SUPERDIVE_MAX_TOKENS”，不再只报 `no JSON object found`。79 项单测、ruff 和 GUI 冒烟通过。
+- v0.5.2 连续对话：新增「连续对话」开关和 `ContinuousListener`/`UtteranceSegmenter`（16 kHz 单声道，360 ms 预录、约 0.8 秒静音断句、单句最长 28 秒），用 `qwen3-asr-flash` 识别后自动开始任务；每轮结束会带上前 4 轮的用户话和结果摘要继续下一轮。任务执行时不监听；停止/急停/「新任务」会结束对话，结束识别途中会丢弃迟到的识别结果。用合成 PCM + 假麦克风/假 ASR 走通多轮 GUI 流程，77 项单测、ruff 和 Qt GUI 冒烟通过；未做真人连续说话与真实 ASR 的端到端验收。
 - v0.4.3 主窗口去小字：移除品牌行（`● SUPERDIVE / DESKTOP AGENT`）、标题副说明、模型详情副行、模式说明、语音提示、页脚和启动日志提示；三个开关合并成一行，主窗口只留标题、模型名 + 设置按钮、输入框、开关、开始按钮和运行记录（含「收起主窗口」「打开日志文件夹」两个功能链接）。61 个单测、ruff、GUI 冒烟和 Tk 截图检查通过。
 - v0.4.2 界面放大：删除左侧星空主视觉 `_make_hero` 及对应 PIL 依赖，主窗口改为居中单栏（约 1000×910，按屏幕自适应，并避开顶部小框）；主标题 30、任务输入 20、日志 15、启动按钮 22，次要从 10–13 提升到 13–16；顶部条从 860×58 放大到 1000×72，输入 17、主要按钮 14–15，设置弹窗 680×720 并同步放大字段和按钮；页脚/占位符颜色加深。本机真实 Tk 截图检查主窗口、顶部条、设置弹窗均无截断；61 个单测、ruff、GUI 冒烟通过。
 - v0.4.1 代码整理：删掉无引用的模块常量（`MOD_WIN`、`ACCENT`、`ACCENT_LIGHT`）和 8 个只写不读的实例状态（如 `ScreenSampler.captured`、`SingleInstance.error`、Chat planner 的 `last_text`）；统一 CLI 版本号来源并合并重复导入；GUI 的千问实时模型/Key/业务空间/地域读取合并为 `RealtimeConfig.from_env()` 快照，语音输入和状态栏复用同一份配置；补充 5 个配置/dotenv 单测与 ruff 检查配置。61 个单测、ruff、GUI 冒烟通过。
@@ -230,7 +236,7 @@ SUPERDIVE_REALTIME_API_KEY=sk-你的百炼Key
 **未验证 / 还没做：**
 
 - 真实模型的完整多步桌面任务成功率与成本（已跑过一次 7 步搜索任务和一次 5 步实时任务，但还没有固定任务集评测）。
-- 真人麦克风听写的准确率/噪声鲁棒性、语音播报的主观听感验收、边说边做、全双工打断（v0.4.0 只做了可选的单句输入与结果播报）。
+- 真人对着麦克风连续对话的准确率/噪声鲁棒性、停顿阈值是否适合你的环境、语音播报的主观听感验收，以及边说边做/全双工打断。v0.5.2 只做了半双工轮次和整句 ASR（没有临时字幕）。
 - 把每步约 5 秒的模型首 token 等待压下去：Chat 路径的同一端点/模型无显著改进；v0.3.0 实时路径首步约 2.9–3.5s、后续约 0.8–1.5s，已显著更快，但后续的连续推帧/流式多动作/边说边做语音还没做。
 - 实时模式的长任务稳定性：单会话 8 轮硬上限用“轮换 + 最近 6 步摘要”规避，已验证 11 轮 wait 任务；尚未验证轮换后的复杂任务、多个应用、长文本输入，以及 `Turn queue overflow` 在摘要轮换前偶发时的自动重试。
 - 画面变化检测只看整屏缩略图差异，不做 OCR/语义验收；若任务本来就不改变屏幕（如复制到剪贴板）而模型重复同一动作，可能被循环保护提前停止；此时重新发起任务即可。提前 `done` 的守卫是“最后一步画面没变时拒绝第一次 done”，并不能证明消息真的送达，只迫使模型再看一帧。
@@ -242,11 +248,13 @@ SUPERDIVE_REALTIME_API_KEY=sk-你的百炼Key
 ## 开发
 
 ```powershell
-cd D:\Superdive
+cd D:\path\to\Superdive
 .\.venv\Scripts\python.exe -m unittest discover -s tests -v
 .\.venv\Scripts\python.exe tools\input_selftest.py
 .\.venv\Scripts\python.exe tools\gui_smoketest.py
 .\.venv\Scripts\python.exe tools\latency_probe.py
 ```
 
-License：待项目作者决定。
+## License
+
+[MIT](LICENSE) © 2026 Superdive contributors.
