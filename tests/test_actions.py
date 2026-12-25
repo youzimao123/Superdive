@@ -66,6 +66,77 @@ class ActionTests(unittest.TestCase):
             pointer.send.assert_not_called()
             physical.assert_not_called()
 
+    def test_modern_window_classification_uses_real_mouse_only_for_uwp_and_winui(self):
+        from superdive.actions import _is_modern_target
+
+        self.assertTrue(_is_modern_target({"process": "SystemSettings.exe", "class": "ApplicationFrameWindow"}))
+        self.assertTrue(_is_modern_target({"process": "ApplicationFrameHost.exe", "class": "ApplicationFrameWindow"}))
+        self.assertTrue(_is_modern_target({"process": "SomeApp.exe", "class": "Windows.UI.Core.CoreWindow"}))
+        self.assertTrue(_is_modern_target({"process": "SomeApp.exe", "class": "WinUIDesktopWin32WindowClass"}))
+        self.assertFalse(_is_modern_target({"process": "notepad.exe", "class": "Notepad"}))
+        self.assertFalse(_is_modern_target({"process": "msedge.exe", "class": "Chrome_WidgetWin_1"}))
+        self.assertFalse(_is_modern_target({}))
+
+    def test_modern_target_dispatches_real_mouse_click_and_scroll(self):
+        from superdive.actions import WindowsExecutor
+
+        executor = WindowsExecutor.__new__(WindowsExecutor)
+        with patch("superdive.actions._WindowPointer") as pointer_cls, \
+                patch("superdive.actions._real_mouse_click") as real_click, \
+                patch("superdive.actions._real_mouse_scroll") as real_scroll, \
+                patch("superdive.actions._send_inputs") as physical, \
+                patch("superdive.actions.time.sleep"):
+            pointer = pointer_cls.return_value
+            pointer.non_client = False
+            pointer.real_mouse = True
+            pointer.target = {"process": "SystemSettings.exe", "class": "ApplicationFrameWindow"}
+            result = executor.execute({"action": "click", "x": 10, "y": 20}, make_frame())
+            real_click.assert_called_once_with(20, 40, 1)
+            self.assertIn("via real mouse", result)
+            self.assertIn("SystemSettings.exe", result)
+            pointer.send.assert_not_called()
+            result = executor.execute({"action": "scroll", "x": 10, "y": 20, "amount": -2}, make_frame())
+            real_scroll.assert_called_once_with(20, 40, -2)
+            self.assertIn("via real mouse", result)
+            physical.assert_not_called()
+
+    def test_real_mouse_click_sends_absolute_move_and_button_events(self):
+        from superdive.actions import (
+            _MOUSEEVENTF_ABSOLUTE, _MOUSEEVENTF_LEFTDOWN, _MOUSEEVENTF_LEFTUP,
+            _MOUSEEVENTF_MOVE, _MOUSEEVENTF_VIRTUALDESK, _real_mouse_click,
+        )
+
+        with patch("superdive.actions._send_inputs") as send, patch("superdive.actions.time.sleep"):
+            _real_mouse_click(100, 200, count=2)
+        batches = [call.args[0] for call in send.call_args_list]
+        self.assertEqual(len(batches), 5)
+        items = [item for batch in batches for item in batch]
+        flags = [item.u.mi.dwFlags for item in items]
+        self.assertEqual(flags[0], _MOUSEEVENTF_MOVE | _MOUSEEVENTF_ABSOLUTE | _MOUSEEVENTF_VIRTUALDESK)
+        self.assertEqual(flags[1:], [_MOUSEEVENTF_LEFTDOWN, _MOUSEEVENTF_LEFTUP,
+                                    _MOUSEEVENTF_LEFTDOWN, _MOUSEEVENTF_LEFTUP])
+
+    def test_launch_windows_settings_uses_ms_settings_uri(self):
+        from superdive.actions import WindowsExecutor, _is_windows_settings_query
+
+        self.assertTrue(_is_windows_settings_query("Windows Settings"))
+        self.assertTrue(_is_windows_settings_query("设置"))
+        self.assertFalse(_is_windows_settings_query("File Converter Settings"))
+        window = {"hwnd": 123, "title": "设置", "class": "ApplicationFrameWindow", "pid": 456, "area": 900}
+        executor = WindowsExecutor.__new__(WindowsExecutor)
+        with patch("superdive.actions._list_candidate_windows", side_effect=[[], [window]]), \
+                patch("superdive.actions._process_name", return_value="SystemSettings.exe"), \
+                patch("superdive.actions._activate_window", return_value=True) as activate, \
+                patch("superdive.actions.find_start_menu_shortcut") as shortcut, \
+                patch("superdive.actions.os.startfile") as startfile, \
+                patch("superdive.actions.time.sleep"):
+            result = executor.execute({"action": "launch", "app": "Windows Settings"}, make_frame())
+        startfile.assert_called_once_with("ms-settings:")
+        shortcut.assert_not_called()
+        activate.assert_called_once_with(123)
+        self.assertIn("Windows Settings", result)
+        self.assertIn("设置", result)
+
     def test_post_message_failure_names_elevated_target_and_keeps_diagnostics(self):
         error = _post_message_error(
             {"title": "Watt Toolkit", "process": "Steam++.exe", "elevated": True}, 5,

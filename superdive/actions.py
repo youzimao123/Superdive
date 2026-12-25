@@ -311,6 +311,57 @@ def find_start_menu_shortcut(query: str, roots: list[Path] | None = None) -> Pat
     return finalists[0]
 
 
+_SETTINGS_QUERIES = {
+    "settings", "windows settings", "windows setting", "system settings", "windows system settings",
+    "设置", "系统设置", "windows 设置", "windows设置", "windows 系统设置", "windows系统设置",
+    "ms settings",
+}
+
+
+def _is_windows_settings_query(query: str) -> bool:
+    return _name_key(query) in _SETTINGS_QUERIES
+
+
+def _wait_for_settings_window(before: set[int], timeout: float = 5.0) -> dict[str, Any] | None:
+    """Find the real Windows Settings window (not File Converter Settings)."""
+
+    deadline = time.monotonic() + max(0.2, timeout)
+    while time.monotonic() < deadline:
+        found: list[dict[str, Any]] = []
+        for window in _list_candidate_windows():
+            try:
+                process = _process_name(int(window.get("pid") or 0)).lower()
+            except Exception:
+                process = ""
+            title = str(window.get("title") or "")
+            if process == "systemsettings.exe" or title in ("设置", "Settings"):
+                found.append(window)
+        if found:
+            new = [window for window in found if int(window.get("hwnd") or 0) not in before]
+            return max(new or found, key=lambda item: int(item.get("area") or 0))
+        time.sleep(0.15)
+    return None
+
+
+def _launch_windows_settings() -> str:
+    before = {int(window["hwnd"]) for window in _list_candidate_windows()}
+    try:
+        os.startfile("ms-settings:")  # type: ignore[attr-defined]
+    except OSError as exc:
+        raise ActionError(
+            "无法打开 Windows 设置：%s" % exc,
+            kind="settings_launch_failed",
+            hint="请按 Win+I 或从开始菜单打开设置后再试。",
+        ) from exc
+    target = _wait_for_settings_window(before)
+    if target is None:
+        return "opened Windows Settings via ms-settings: (window not found yet)"
+    focused = _activate_window(int(target["hwnd"]))
+    if focused:
+        return "opened Windows Settings via ms-settings: and focused window %r" % target["title"]
+    return "opened Windows Settings via ms-settings:; window %r was found but could not be focused" % target["title"]
+
+
 _IGNORED_WINDOW_CLASSES = {
     "Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd",
     "Windows.UI.Core.CoreWindow", "ForegroundStaging",
@@ -515,7 +566,10 @@ _KEYEVENTF_KEYUP = 0x0002
 _KEYEVENTF_UNICODE = 0x0004
 _MOUSEEVENTF_LEFTDOWN = 0x0002
 _MOUSEEVENTF_LEFTUP = 0x0004
+_MOUSEEVENTF_MOVE = 0x0001
 _MOUSEEVENTF_WHEEL = 0x0800
+_MOUSEEVENTF_ABSOLUTE = 0x8000
+_MOUSEEVENTF_VIRTUALDESK = 0x4000
 _VK_RETURN = 0x0D
 _VK_TAB = 0x09
 
@@ -691,6 +745,22 @@ def _chrome_kind(hit_code: int) -> str:
     return ""
 
 
+_MODERN_WINDOW_CLASSES = {"applicationframewindow", "windows.ui.core.corewindow"}
+_MODERN_PROCESSES = {"systemsettings.exe", "applicationframehost.exe"}
+
+
+def _is_modern_target(info: dict[str, Any]) -> bool:
+    """UWP/XAML windows ignore posted client mouse messages; use real input there."""
+
+    process = str(info.get("process") or "").strip().lower()
+    cls = str(info.get("class") or "").strip().lower()
+    return process in _MODERN_PROCESSES or cls in _MODERN_WINDOW_CLASSES or cls.startswith("winui")
+
+
+def _target_tag(info: dict[str, Any]) -> str:
+    return "%s/%s" % (info.get("process") or "?", info.get("class") or "?")
+
+
 class _WindowPointer:
     """Send client-area mouse messages without repositioning the system pointer.
 
@@ -722,6 +792,8 @@ class _WindowPointer:
         self.target = _window_details(self.hwnd)
         self.target["elevated"] = _is_process_elevated(self.target["pid"])
         self.root = int(u.GetAncestor(self.hwnd, 2) or self.hwnd)  # GA_ROOT
+        self.root_details = _window_details(self.root) if self.root and self.root != self.hwnd else self.target
+        self.real_mouse = _is_modern_target(self.target) or _is_modern_target(self.root_details)
         self.non_client = False
         self.chrome_kind = ""
         point = self.client(x, y)
@@ -814,10 +886,52 @@ class _WindowPointer:
             raise _post_message_error(self.target, int(ctypes.get_last_error()) or None)
 
 
-def _click(x: int, y: int, count: int = 1) -> str | None:
+def _real_mouse_move(x: int, y: int) -> None:
+    """Move the physical pointer using normalized virtual-desktop coordinates."""
+
+    user32 = ctypes.windll.user32
+    user32.GetSystemMetrics.argtypes = [ctypes.c_int]
+    user32.GetSystemMetrics.restype = ctypes.c_int
+    left = int(user32.GetSystemMetrics(76))
+    top = int(user32.GetSystemMetrics(77))
+    width = max(1, int(user32.GetSystemMetrics(78)))
+    height = max(1, int(user32.GetSystemMetrics(79)))
+    nx = int(round((x - left) * 65535 / max(1, width - 1)))
+    ny = int(round((y - top) * 65535 / max(1, height - 1)))
+    _send_inputs([_mouse_input(
+        _MOUSEEVENTF_MOVE | _MOUSEEVENTF_ABSOLUTE | _MOUSEEVENTF_VIRTUALDESK, nx, ny,
+    )])
+
+
+def _real_mouse_click(x: int, y: int, count: int = 1) -> None:
+    """Click like a person would; required by UWP/XAML windows that ignore posted messages."""
+
+    _real_mouse_move(x, y)
+    time.sleep(0.06)
+    for index in range(count):
+        _send_inputs([_mouse_input(_MOUSEEVENTF_LEFTDOWN)])
+        time.sleep(0.035)
+        _send_inputs([_mouse_input(_MOUSEEVENTF_LEFTUP)])
+        if index + 1 < count:
+            time.sleep(0.08)
+
+
+def _real_mouse_scroll(x: int, y: int, amount: int) -> None:
+    _real_mouse_move(x, y)
+    time.sleep(0.04)
+    _send_inputs([_mouse_input(_MOUSEEVENTF_WHEEL, 0, 0, int(amount) * 120)])
+
+
+def _click(x: int, y: int, count: int = 1) -> str:
     target = _WindowPointer(x, y, activate=True, allow_chrome=True)
     if getattr(target, "non_client", False) is True:
         return target.chrome_click(count)
+    tag = _target_tag(getattr(target, "target", {}) or {})
+    if getattr(target, "real_mouse", False) is True:
+        _real_mouse_click(x, y, count)
+        return "clicked screen (%d, %d)%s via real mouse [%s]" % (
+            x, y, " twice" if count > 1 else "", tag,
+        )
     target.send(0x0200, x, y)
     for i in range(count):
         target.send(0x0203 if i else 0x0201, x, y, 1)
@@ -825,7 +939,9 @@ def _click(x: int, y: int, count: int = 1) -> str | None:
         target.send(0x0202, x, y)
         if count > 1:
             time.sleep(0.07)
-    return None
+    return "clicked screen (%d, %d)%s via virtual mouse [%s]" % (
+        x, y, " twice" if count > 1 else "", tag,
+    )
 
 
 def _drag(x1: int, y1: int, x2: int, y2: int) -> None:
@@ -906,10 +1022,7 @@ class WindowsExecutor:
             raise ActionError("done actions do not execute")
         if name in ("click", "double_click"):
             x, y = scale_point(action["x"], action["y"], frame)
-            outcome = _click(x, y, count=2 if name == "double_click" else 1)
-            if outcome:
-                return outcome
-            return "clicked screen (%d, %d)%s" % (x, y, " twice" if name == "double_click" else "")
+            return _click(x, y, count=2 if name == "double_click" else 1)
         if name == "move":
             x, y = scale_point(action["x"], action["y"], frame)
             _WindowPointer(x, y).send(0x0200, x, y)
@@ -926,6 +1039,8 @@ class WindowsExecutor:
             _press_combo(action["keys"])
             return "pressed " + "+".join(action["keys"])
         if name == "launch":
+            if _is_windows_settings_query(action["app"]):
+                return _launch_windows_settings()
             shortcut = find_start_menu_shortcut(action["app"])
             if shortcut is None:
                 raise ActionError("no Start-menu shortcut matches %r (try a shorter app name such as 'WPS Office')" % action["app"])
@@ -948,7 +1063,13 @@ class WindowsExecutor:
                 x, y = scale_point(action["x"], action["y"], frame)
             else:
                 x, y = frame.cursor
-            _WindowPointer(x, y).send(0x020A, x, y, ((action["amount"] * 120) & 0xffff) << 16)
+            pointer = _WindowPointer(x, y)
+            if getattr(pointer, "real_mouse", False) is True:
+                _real_mouse_scroll(x, y, action["amount"])
+                return "scrolled %s %d notch(es) via real mouse" % (
+                    "up" if action["amount"] > 0 else "down", abs(action["amount"]),
+                )
+            pointer.send(0x020A, x, y, ((action["amount"] * 120) & 0xffff) << 16)
             return "scrolled %s %d notch(es)" % ("up" if action["amount"] > 0 else "down", abs(action["amount"]))
         if name == "wait":
             interrupted = _sleep_interruptible(action["seconds"], stop_event)

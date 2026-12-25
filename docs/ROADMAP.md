@@ -2,7 +2,7 @@
 
 目标：在 Windows 上独立运行的 **OpenAI Skydive 高保真复刻**——顶部常驻输入条、边看边做、随时打断改向、屏幕教学层；自有品牌与实现，不使用官方闭源服务或资源。
 
-当前状态：**v0.5.4：M1 外壳；M2 流式/计时/延迟诊断；动作后稳定窗 + launch 优先 + launch 置前；M3 实时适配第一版（千问 Omni Realtime WebSocket、文字指令、屏幕帧、`computer_action` 工具调用；v0.4.0 加入可选单句语音输入与结果播报，默认关闭；v0.5.2 加入本地停顿断句 + 自动提交的连续语音对话，半双工轮次，默认关闭；v0.5.3 把 Chat 单次输出预算扩到 16384 token 并改进截断提示）。已用真实百炼 Key 实测：`打开豆包发你好` 7 步 20.0s 完成；修复了归一化坐标换算、每步静音前置、8 轮会话上限轮换、裸 JSON 回退、漏 `"y"` 坐标简写与有界格式重试；v0.3.3 加入画面变化检测、2 次无效重复停止、done 一次拒绝验证守卫；v0.3.4 加入实时 response.cancel 可打断（真实生成中取消 0.11s 退出）；v0.3.5 把越界坐标纳入一次纠正重试（要求模型改用 0–1000 归一化坐标重发，不猜图像像素）。**
+当前状态：**v0.5.5：M1 外壳；M2 流式/计时/延迟诊断；动作后稳定窗 + launch 优先 + launch 置前；M3 实时适配第一版（千问 Omni Realtime WebSocket、文字指令、屏幕帧、`computer_action` 工具调用；v0.4.0 加入可选单句语音输入与结果播报，默认关闭；v0.5.2 加入本地停顿断句 + 自动提交的连续语音对话，半双工轮次，默认关闭；v0.5.3 把 Chat 单次输出预算扩到 16384 token 并改进截断提示）。已用真实百炼 Key 实测：`打开豆包发你好` 7 步 20.0s 完成；修复了归一化坐标换算、每步静音前置、8 轮会话上限轮换、裸 JSON 回退、漏 `"y"` 坐标简写与有界格式重试；v0.3.3 加入画面变化检测、2 次无效重复停止、done 一次拒绝验证守卫；v0.3.4 加入实时 response.cancel 可打断（真实生成中取消 0.11s 退出）；v0.3.5 把越界坐标纳入一次纠正重试（要求模型改用 0–1000 归一化坐标重发，不猜图像像素）。**
 
 ## 已完成
 
@@ -135,6 +135,13 @@
 - [x] 新增点击专用防循环逻辑：相同点击连续两次后只有焦点框/光标闪烁之类的小变化，就按“可能点偏了”停止；整屏明显变化（如翻页）仍允许重复点击。
 - [x] 失败时把带红圈点击位置的截图保存为运行目录的 `failure-*.png`，步骤日志写 `failure_screenshot`；`_finish` 的非成功状态额外保留 `final-*.png`。
 - [x] 临时 Tk 窗口实测标题栏命中 `caption`、单击激活、双击最大化；83 个单测通过（新增 4 项），ruff 与 Qt GUI 冒烟通过。
+
+### v0.5.5 Windows 设置真实鼠标兜底
+
+- [x] 点击/滚动前识别现代窗口：`SystemSettings.exe`、`ApplicationFrameHost.exe`、`ApplicationFrameWindow`、`Windows.UI.Core.CoreWindow` 以及 `WinUI*` 窗口自动改用 SendInput 真实鼠标事件（会移动系统指针）；其他窗口继续使用 PostMessage 虚拟鼠标。
+- [x] `launch("Windows Settings"/"设置")` 直接走 `ms-settings:`，不再误匹配 File Converter Settings；增加等待/查找真正的设置窗口并聚焦。
+- [x] 点击结果附带 `via real mouse` / `via virtual mouse` 和目标进程/窗口类型，方便在日志里判断输入路径。
+- [x] 真实 Windows 11 设置窗口实测：新代码成功打开设置；`_click(548, 435)` 返回 `via real mouse [SystemSettings.exe/ApplicationFrameWindow]`，点击“系统”后 UIA 内容切换为“系统组件 / 有效释放存储空间”等系统页；87 个单测通过（新增 4 项），ruff 与 GUI 冒烟通过。
 
 ## 下一步
 
