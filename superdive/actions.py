@@ -11,6 +11,10 @@ from ctypes import wintypes
 from pathlib import Path
 from typing import Any
 
+from .board import (
+    BoardError, MAX_BOARD_NOTE_CHARS, MAX_BOARD_SVG_CHARS, MAX_BOARD_TITLE_CHARS,
+    sanitize_svg,
+)
 from .capture import Frame
 
 SUPPORTED_ACTIONS = (
@@ -23,6 +27,7 @@ SUPPORTED_ACTIONS = (
     "scroll",
     "drag",
     "wait",
+    "draw",
     "done",
 )
 
@@ -235,6 +240,30 @@ def normalize_action(payload: Any) -> dict[str, Any]:
         if seconds < 0 or seconds > 10:
             raise ActionError("'seconds' must be between 0 and 10")
         out["seconds"] = seconds
+    elif name == "draw":
+        clear = payload.get("clear", False)
+        if not isinstance(clear, bool):
+            raise ActionError("'clear' must be true or false")
+        svg = _text(payload, "svg", MAX_BOARD_SVG_CHARS).strip()
+        note = _text(payload, "note", MAX_BOARD_NOTE_CHARS).strip()
+        title = _text(payload, "title", MAX_BOARD_TITLE_CHARS).strip()
+        if svg:
+            try:
+                svg = sanitize_svg(svg)
+            except BoardError as exc:
+                raise ActionError("invalid 'svg' for draw: %s" % exc) from exc
+        box = payload.get("box")
+        if box is not None:
+            if (not isinstance(box, (list, tuple)) or len(box) != 3
+                    or any(isinstance(value, bool) or not isinstance(value, (int, float)) for value in box)):
+                raise ActionError("'box' must be [x, y, width] numbers for draw")
+            box_values = [float(value) for value in box]
+            if not all(math.isfinite(value) for value in box_values) or box_values[2] <= 0:
+                raise ActionError("'box' must be finite with positive width")
+            out["box"] = box_values
+        if not (clear or svg or note):
+            raise ActionError("'draw' needs 'svg' or 'note' (or clear=true to erase the board)")
+        out.update({"clear": clear, "svg": svg, "note": note, "title": title})
     elif name == "done":
         out["summary"] = _text(payload, "summary", MAX_SUMMARY_CHARS) or "done"
     return out
@@ -1050,6 +1079,15 @@ class WindowsExecutor:
             x, y = scale_point(action["x"], action["y"], frame)
             return _click(x, y, count=2 if name == "double_click" else 1,
                           learned_roots=self._learned_roots())
+        if name == "draw":
+            parts = []
+            if action.get("clear"):
+                parts.append("cleared the whiteboard")
+            if action.get("svg"):
+                parts.append("added a drawing layer")
+            if action.get("note"):
+                parts.append("shown an explanation card")
+            return "; ".join(parts) + " on Superdive's transparent overlay (underlying apps untouched)"
         if name == "move":
             x, y = scale_point(action["x"], action["y"], frame)
             _WindowPointer(x, y).send(0x0200, x, y)

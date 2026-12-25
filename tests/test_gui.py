@@ -236,3 +236,65 @@ class DesktopUiTests(unittest.TestCase):
         self.assertFalse(self.window.voice_continuous.isChecked())
         self.assertFalse(self.window.voice_continuous.isEnabled())
         self.assertIn("SUPERDIVE_VOICE_CONTINUOUS=0", self.client.env_path.read_text("utf-8"))
+
+    def test_explanation_context_is_prepended_only_for_the_model_prompt(self):
+        self.client._explanation_turns = [{
+            "user": "讲一下这个公式", "assistant": "它描述质量与能量的关系。",
+        }]
+        self.window.editor.setPlainText("为什么是平方？")
+        with patch.object(self.client.overlay, "has_board", return_value=True), \
+                patch.object(self.client, "_make_planner", return_value=object()), \
+                patch.object(self.client, "_ensure_consent", return_value=True), \
+                patch.object(self.client, "_begin") as begin:
+            self.assertTrue(self.client.start_task())
+        prompt = begin.call_args.args[0]
+        self.assertIn("它描述质量与能量的关系", prompt)
+        self.assertIn("为什么是平方？", prompt)
+        self.assertEqual(begin.call_args.kwargs["display_task"], "为什么是平方？")
+        self.assertEqual(self.window.editor.toPlainText(), "为什么是平方？")
+
+    def test_draw_step_keeps_board_and_records_explanation_after_finish(self):
+        from superdive.actions import normalize_action
+        from superdive.loop import LoopResult
+        from superdive.overlay import ObservationOverlay
+
+        self.assertIsInstance(self.client.overlay, ObservationOverlay)
+        self.client.overlay.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+        self.addCleanup(self.client.overlay.hide_for_session)
+        self.client.session_active = True
+        self.client._preview = False
+        self.client._session_display_task = "讲一下这个公式"
+        self.client.current_log = None
+        frame = Frame(index=1, captured_at=0.0, width=640, height=400,
+                      screen_width=640, screen_height=400, cursor=(10, 20),
+                      digest="x", jpeg=b"\xff\xd8fake")
+        action = normalize_action({
+            "action": "draw", "title": "公式含义",
+            "note": "它描述质量与能量的关系。", "box": [340, 60, 260],
+            "svg": "<svg viewBox='0 0 640 400'><circle cx='220' cy='190' r='60' "
+                   "fill='none' stroke='#FFB020' stroke-width='5'/></svg>",
+        })
+        self.client._on_step({
+            "step": 1, "frame": frame, "action": action, "action_raw": action,
+            "result": "added a drawing layer; shown an explanation card", "error": None,
+        })
+        self.assertTrue(self.client.overlay.has_board())
+        self.assertEqual(len(self.client.overlay.board_renderers), 1)
+        self.client._finish(LoopResult("done", 1, "已讲解"))
+        self.assertTrue(self.client.overlay.has_board())
+        self.assertTrue(self.client.overlay.isVisible())
+        self.assertEqual(self.client._explanation_turns[-1]["assistant"], "它描述质量与能量的关系。")
+
+        self.window.editor.setPlainText("擦掉")
+        self.client.session_active = True
+        self.client._preview = False
+        self.client._session_display_task = "擦掉"
+        self.client._on_step({
+            "step": 1, "frame": frame,
+            "action": {"action": "draw", "clear": True},
+            "action_raw": {"action": "draw", "clear": True},
+            "result": "cleared the whiteboard", "error": None,
+        })
+        self.assertFalse(self.client.overlay.has_board())
+        self.client._finish(LoopResult("done", 1, "已擦掉"))
+        self.assertEqual(self.client._explanation_turns, [])

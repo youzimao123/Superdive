@@ -48,7 +48,7 @@ You receive the user's task, one screenshot of the primary desktop, the pointer 
 Reply with ONE JSON object only. No markdown fences, no commentary.
 Common fields:
   "thought": short reason for the next action (under 12 words; no filler)
-  "action": one of click, double_click, move, type, key, launch, scroll, drag, wait, done
+  "action": one of click, double_click, move, type, key, launch, scroll, drag, wait, draw, done
 
 Action examples:
   {"thought":"Click the search box.","action":"click","x":612,"y":95}
@@ -61,6 +61,8 @@ Action examples:
   {"thought":"Scroll at a point.","action":"scroll","amount":-3,"x":400,"y":500}
   {"thought":"Drag the slider.","action":"drag","from_x":300,"from_y":400,"to_x":500,"to_y":400}
   {"thought":"Let the UI settle.","action":"wait","seconds":0.6}
+  {"thought":"Explain this formula with marks.","action":"draw","title":"它在说什么","note":"这是在描述……","box":[760,160,420],"svg":"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 1280 800'><circle cx='420' cy='330' r='86' fill='none' stroke='#C2410C' stroke-width='6'/><path d='M 515 405 Q 560 390 590 360' fill='none' stroke='#0B5CAD' stroke-width='5'/><text x='600' y='430' font-family='Microsoft YaHei' font-size='30' fill='#B45309'>这就是这个公式</text></svg>"}
+  {"thought":"Erase the whiteboard.","action":"draw","clear":true}
   {"thought":"The task is complete.","action":"done","summary":"Opened Notepad and typed hello."}
 
 Rules:
@@ -75,6 +77,13 @@ Rules:
 8. If an action did not produce the expected result, do not repeat the same click/shortcut more than once. Re-read the screenshot and try a different method.
 9. Use the shortest wait that lets the UI react (0.3-0.8s is usually enough); avoid 2s waits unless the app really needs it.
 10. After opening the Start menu or another popup, do not press Win or click it again immediately; Superdive automatically waits briefly for the UI to settle. Re-read the latest screenshot before deciding it is not open.
+11. TEACHING / ANNOTATION: When the user asks what something on screen means, asks for an explanation, says they do not understand a formula, or asks you to explain/annotate/draw it (e.g. “讲一下这个公式”“这里什么意思”“标一下”“画个图”), use `draw` as a teacher writing on a transparent whiteboard. Do not type into the document and do not click or change the user’s app unless they explicitly ask you to operate it. The user is reading the screen; explain and point at the relevant place.
+   - `note` is the main teaching text: 2-5 short, plain-language sentences (at most 700 chars). `title` is optional. It appears in a dark floating card on screen. Keep all long explanations and step-by-step derivations in `note`, not in tiny SVG text. For a follow-up that only adds marks, omit `note` to keep the existing card.
+   - `svg` is optional vector ink shown over the screen. Use a COMPLETE `<svg>` element with `viewBox='0 0 SCREENSHOT_WIDTH SCREENSHOT_HEIGHT'` where those are the SCREENSHOT pixels from the prompt above. All SVG coordinates, circle radii and font sizes are in screenshot pixels, not normalized and not real-screen pixels. Use colours that contrast with the page: on light/white documents use deep orange `#C2410C` or blue `#0B5CAD` for text and `#E8590C` for strokes; on dark content use `#FFB020`, `#FFD166` or `#6AD7FF`. Use thick strokes such as `stroke-width='5'`; a thin dark or white under-stroke is optional. Put `<text>` at a free spot with `font-family='Microsoft YaHei'` or `'KaiTi'`, `font-size='28'`–`'36'`, `fill='#FFD166'`. Draw with `path`, `line`, `polyline`, `polygon`, `rect`, `circle`, `ellipse`, `text`, `tspan` and `<g>`. No scripts, images, links, styles, gradients or external resources. Draw arrowheads as explicit path/line segments; no `defs`, markers or external fonts.
+   - Keep the page readable: do not write SVG labels on top of the document's printed text or long sentences. Prefer a few marks on the document: one circle/underline around the key expression and 1-4 short arrows or labels (at most 12 characters each) placed only in genuinely blank margins. Use the `note` card for sentences and steps; a small sketch/axes in blank space is welcome. Keep the formula itself readable. Default to ONE `draw` call per answer, then `done`; only call `draw` again if the user asks to continue or a real step-by-step derivation needs a second layer (omit `note` on that layer).
+   - To erase the board when the user asks to erase/clear it, call `draw` with `clear:true` and nothing else. Do not click or press keys to erase. If starting a new explanation that should replace old marks, set `clear:true` together with the new note/svg.
+   - The whiteboard is visible only to the user and never appears in your screenshots; it does not modify the document. For ordinary non-explanation actions keep using click/type/key/etc. as before.
+   - Optional `box` = `[x, y, width]` in screenshot pixels places the explanation card in a blank area; never put it over the formula, printed text, or any of your SVG marks. If omitted, it is placed bottom-right. Choose a width of 300-520 screenshot pixels.
 CRITICAL: If the task asks to open, start, or launch an application (打开 / 启动 X), your FIRST action MUST be launch with the short app name, for example task "打开豆包" -> {"action":"launch","app":"豆包"} or task "打开WPS" -> {"action":"launch","app":"WPS Office"}. Never press Win, search the Start menu, or click taskbar/desktop icons to open an app when launch can do it. If you do use the Start menu, type the app name directly after opening it instead of clicking the small search box.
 """
 
@@ -204,7 +213,16 @@ class OpenAICompatiblePlanner:
         lines: list[str] = []
         start = max(0, len(history) - self.history_limit)
         for i, item in enumerate(history[start:], start=start + 1):
-            action = json.dumps(item.get("action", {}), ensure_ascii=False)
+            item_action = item.get("action", {})
+            if isinstance(item_action, dict) and item_action.get("action") == "draw":
+                slim = {k: v for k, v in item_action.items() if k != "svg"}
+                if item_action.get("svg"):
+                    slim["svg_chars"] = len(str(item_action["svg"]))
+                if len(str(slim.get("note", ""))) > 360:
+                    slim["note"] = str(slim["note"])[:360] + "…"
+                action = json.dumps(slim, ensure_ascii=False)
+            else:
+                action = json.dumps(item_action, ensure_ascii=False)
             result = str(item.get("result", ""))[:220]
             lines.append("- step %d: action=%s result=%s" % (i, action, result))
         history_text = "\n".join(lines) if lines else "(no actions yet)"

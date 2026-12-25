@@ -48,6 +48,16 @@ def describe(action: Any) -> str:
         return "拖动至 (%s, %s)" % (action.get("to_x"), action.get("to_y"))
     if kind == "wait":
         return "等待 %s 秒" % action.get("seconds", "")
+    if kind == "draw":
+        parts = []
+        if action.get("clear"):
+            parts.append("清空白板")
+        if action.get("note"):
+            title = str(action.get("title") or "").strip()
+            parts.append("讲解" + ("“%s”" % title if title else ""))
+        if action.get("svg"):
+            parts.append("在屏幕上画图标注")
+        return "，".join(parts) or "纸板操作"
     if kind == "done":
         return str(action.get("summary") or "结束任务")
     return "检查动作"

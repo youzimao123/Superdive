@@ -255,6 +255,57 @@ class ActionTests(unittest.TestCase):
             self.assertEqual(find_start_menu_shortcut("Keil", [root]).name, "Keil uVision5.lnk")
             self.assertIsNone(find_start_menu_shortcut("Photoshop", [root]))
 
+    def test_draw_action_validation(self):
+        svg = (
+            "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 1280 800'>"
+            "<circle cx='420' cy='330' r='86' fill='none' stroke='#FFB020' stroke-width='6'/>"
+            "<text x='600' y='430' font-size='30'>为什么？</text></svg>"
+        )
+        action = normalize_action({
+            "action": "draw", "title": "公式含义", "note": "两边同乘 c²。",
+            "box": [760, 160, 420], "svg": svg,
+        })
+        self.assertEqual(action["action"], "draw")
+        self.assertEqual(action["note"], "两边同乘 c²。")
+        self.assertEqual(action["box"], [760.0, 160.0, 420.0])
+        self.assertIn("<circle", action["svg"])
+        self.assertIn("为什么？", action["svg"])
+        cleared = normalize_action({"action": "draw", "clear": True})
+        self.assertTrue(cleared["clear"])
+        self.assertEqual(cleared["svg"], "")
+        for bad in (
+            {"action": "draw"},
+            {"action": "draw", "clear": "yes", "note": "x"},
+            {"action": "draw", "note": "x", "box": [1, 2]},
+            {"action": "draw", "note": "x", "box": [1, 2, 0]},
+            {"action": "draw", "note": "x", "box": [1, 2, True]},
+            {"action": "draw", "svg": "<svg><script>alert(1)</script></svg>"},
+            {"action": "draw", "svg": "<svg></svg>"},
+            {"action": "draw", "note": "x" * 701},
+        ):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ActionError):
+                    normalize_action(bad)
+
+    def test_draw_does_not_send_mouse_or_keyboard_input(self):
+        from superdive.actions import WindowsExecutor
+
+        executor = WindowsExecutor.__new__(WindowsExecutor)
+        action = normalize_action({
+            "action": "draw", "title": "公式含义", "note": "这个公式描述质量与能量的关系。",
+            "box": [760, 160, 420],
+            "svg": "<svg viewBox='0 0 1280 800'><path d='M 100 100 L 300 200' "
+                   "fill='none' stroke='#FFB020' stroke-width='5'/></svg>",
+        })
+        with patch("superdive.actions._send_inputs") as physical, \
+                patch("superdive.actions._WindowPointer") as pointer:
+            result = executor.execute(action, make_frame())
+        self.assertIn("drawing layer", result)
+        self.assertIn("explanation card", result)
+        self.assertIn("underlying apps untouched", result)
+        physical.assert_not_called()
+        pointer.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

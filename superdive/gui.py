@@ -93,6 +93,9 @@ class SuperdiveApp(QObject):
         self._voice_turn_user = ""
         self._voice_conversation: list[dict[str, str]] = []
         self._voice_generation = 0
+        self._explanation_turns: list[dict[str, str]] = []
+        self._current_board_used = False
+        self._session_display_task = ""
 
         voice_input = env_flag("SUPERDIVE_VOICE_INPUT")
         self.window = MainWindow(voice_input=voice_input, voice_output=env_flag("SUPERDIVE_VOICE_OUTPUT"),
@@ -216,6 +219,8 @@ class SuperdiveApp(QObject):
         if not self.session_active:
             if self._continuous_active:
                 self._end_continuous()
+            self.overlay.clear_board()
+            self._explanation_turns.clear()
             self.window.editor.clear()
             self.window.activity.show_tab(0)
             self.topbar.edit()
@@ -316,6 +321,9 @@ class SuperdiveApp(QObject):
             return False
         if display_task is None:
             display_task = task
+        prompt_task = task
+        if self._explanation_turns and self.overlay.has_board():
+            prompt_task = self._with_explanation_context(task)
         self._starting = True
         try:
             self._speaker.stop()
@@ -328,7 +336,7 @@ class SuperdiveApp(QObject):
                 if close:
                     close()
                 return False
-            self._begin(task, planner, preview, display_task=display_task)
+            self._begin(prompt_task, planner, preview, display_task=display_task)
             return True
         except Exception as exc:
             self._cleanup_session()
@@ -339,6 +347,8 @@ class SuperdiveApp(QObject):
 
     def _begin(self, task: str, planner: Any, preview: bool, *, display_task: str | None = None):
         self._last_task = task
+        self._session_display_task = display_task or task
+        self._current_board_used = False
         self._preview = preview
         self._last_step = ""
         self._last_frame = None
@@ -461,6 +471,14 @@ class SuperdiveApp(QObject):
         self.topbar.status.setText(f"第 {event['step']} 步  ·  {self._last_step}")
         action = event.get("action") or {}
         self._last_action = action or event.get("action_raw") or {}
+        if not event.get("error") and action.get("action") == "draw" and not self._preview:
+            if action.get("clear"):
+                self._explanation_turns.clear()
+            try:
+                self.overlay.apply_draw(action, frame)
+                self._current_board_used = True
+            except Exception as exc:
+                notice(self.topbar, "标注失败", str(exc), danger=True)
         if not event.get("error"):
             target = ("to_x", "to_y") if action.get("action") == "drag" else ("x", "y")
             if all(k in action for k in target):
@@ -498,7 +516,10 @@ class SuperdiveApp(QObject):
             self.kill_switch.stop()
             self.kill_switch = None
         self.stop_event = None
-        self.overlay.hide_for_session()
+        if self._closing:
+            self.overlay.hide_for_session()
+        else:
+            self.overlay.finish_session()
         self.session_active = False
         self.window.set_running(False)
 
@@ -508,6 +529,17 @@ class SuperdiveApp(QObject):
         was_continuous = self._continuous_active
         self.last_result = result
         self._cleanup_session()
+        if self._current_board_used:
+            if self.overlay.has_board():
+                assistant_note = self.overlay.board_note.strip() or str(result.message or "")
+                self._explanation_turns.append({
+                    "user": (self._session_display_task or "")[:800],
+                    "assistant": assistant_note[:1000],
+                })
+                self._explanation_turns = self._explanation_turns[-4:]
+            else:
+                self._explanation_turns.clear()
+            self._current_board_used = False
         preview = result.status == "preview"
         error = result.status not in ("done", "preview", "stopped")
         title = {
@@ -644,6 +676,21 @@ class SuperdiveApp(QObject):
         for index, turn in enumerate(history, 1):
             lines.append("第%d轮用户：%s" % (index, turn["user"]))
             lines.append("第%d轮结果：%s" % (index, turn["assistant"]))
+        lines.append("用户最新指令：" + instruction)
+        return "\n".join(lines)
+
+    def _with_explanation_context(self, instruction: str) -> str:
+        turns = self._explanation_turns[-3:]
+        if not turns:
+            return instruction
+        lines = [
+            "你正在接着前几轮的屏幕讲解回答。用户可能用“这个/它/这里/为什么”指代之前的公式或标注；"
+            "请结合下面的讲解记录和当前屏幕。白板上的旧标注只对用户可见，不在你的截图里。"
+            "如果最新指令是无关的新任务，就忽略这些背景。"
+        ]
+        for index, turn in enumerate(turns, 1):
+            lines.append("第%d轮用户：%s" % (index, turn["user"]))
+            lines.append("第%d轮屏幕说明框：%s" % (index, turn["assistant"]))
         lines.append("用户最新指令：" + instruction)
         return "\n".join(lines)
 

@@ -291,5 +291,26 @@ class OutputBudgetTests(unittest.TestCase):
             thread.join(timeout=2)
 
 
+class TeachingPromptTests(unittest.TestCase):
+    def test_system_prompt_teaches_drawing_and_history_omits_svg_bulk(self):
+        from superdive.planner import SYSTEM_PROMPT
+
+        self.assertIn("TEACHING / ANNOTATION", SYSTEM_PROMPT)
+        self.assertIn('"action":"draw"', SYSTEM_PROMPT)
+        self.assertIn("SCREENSHOT_WIDTH", SYSTEM_PROMPT)
+        planner = OpenAICompatiblePlanner(
+            base_url="https://api.example.com/v1", model="m", api_key="k", timeout=1.0,
+        )
+        svg = "<svg>" + ("x" * 5000) + "</svg>"
+        prompt = planner._prompt_text("讲一下这个公式", make_frame(), [{
+            "action": {"action": "draw", "note": "两边同乘 c²，等式仍然成立。", "svg": svg},
+            "result": "added a drawing layer; shown an explanation card",
+        }], dry_run=False)
+        self.assertNotIn("x" * 200, prompt)
+        self.assertIn("svg_chars", prompt)
+        self.assertIn("两边同乘 c²", prompt)
+        self.assertIn("讲一下这个公式", prompt)
+
+
 if __name__ == "__main__":
     unittest.main()
