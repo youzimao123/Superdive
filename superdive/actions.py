@@ -922,15 +922,22 @@ def _real_mouse_scroll(x: int, y: int, amount: int) -> None:
     _send_inputs([_mouse_input(_MOUSEEVENTF_WHEEL, 0, 0, int(amount) * 120)])
 
 
-def _click(x: int, y: int, count: int = 1) -> str:
+def _click(x: int, y: int, count: int = 1, *, force_real: bool = False,
+           learned_roots: set[int] | None = None) -> str:
     target = _WindowPointer(x, y, activate=True, allow_chrome=True)
     if getattr(target, "non_client", False) is True:
         return target.chrome_click(count)
     tag = _target_tag(getattr(target, "target", {}) or {})
-    if getattr(target, "real_mouse", False) is True:
+    known_modern = getattr(target, "real_mouse", False) is True
+    root = int(getattr(target, "root", 0) or 0)
+    learned = bool(learned_roots and root in learned_roots)
+    if force_real or known_modern or learned:
         _real_mouse_click(x, y, count)
-        return "clicked screen (%d, %d)%s via real mouse [%s]" % (
-            x, y, " twice" if count > 1 else "", tag,
+        if learned_roots is not None and root:
+            learned_roots.add(root)
+        mode = "real mouse fallback" if force_real and not known_modern and not learned else "real mouse"
+        return "clicked screen (%d, %d)%s via %s [%s]" % (
+            x, y, " twice" if count > 1 else "", mode, tag,
         )
     target.send(0x0200, x, y)
     for i in range(count):
@@ -1015,6 +1022,25 @@ class WindowsExecutor:
     def __init__(self) -> None:
         if os.name != "nt":
             raise RuntimeError("Superdive MVP only supports Windows input.")
+        self._real_mouse_roots: set[int] = set()
+
+    def _learned_roots(self) -> set[int]:
+        roots = getattr(self, "_real_mouse_roots", None)
+        if not isinstance(roots, set):
+            roots = set()
+            self._real_mouse_roots = roots
+        return roots
+
+    def execute_real_mouse(self, action: dict[str, Any], frame: Frame,
+                           stop_event: Any = None) -> str:
+        """One fallback click after virtual clicks were proven ineffective."""
+
+        name = action.get("action")
+        if name not in ("click", "double_click"):
+            raise ActionError("real-mouse retry only supports click/double_click")
+        x, y = scale_point(action["x"], action["y"], frame)
+        return _click(x, y, count=2 if name == "double_click" else 1,
+                      force_real=True, learned_roots=self._learned_roots())
 
     def execute(self, action: dict[str, Any], frame: Frame, stop_event: Any = None) -> str:
         name = action["action"]
@@ -1022,7 +1048,8 @@ class WindowsExecutor:
             raise ActionError("done actions do not execute")
         if name in ("click", "double_click"):
             x, y = scale_point(action["x"], action["y"], frame)
-            return _click(x, y, count=2 if name == "double_click" else 1)
+            return _click(x, y, count=2 if name == "double_click" else 1,
+                          learned_roots=self._learned_roots())
         if name == "move":
             x, y = scale_point(action["x"], action["y"], frame)
             _WindowPointer(x, y).send(0x0200, x, y)
@@ -1064,7 +1091,8 @@ class WindowsExecutor:
             else:
                 x, y = frame.cursor
             pointer = _WindowPointer(x, y)
-            if getattr(pointer, "real_mouse", False) is True:
+            root = int(getattr(pointer, "root", 0) or 0)
+            if getattr(pointer, "real_mouse", False) is True or root in self._learned_roots():
                 _real_mouse_scroll(x, y, action["amount"])
                 return "scrolled %s %d notch(es) via real mouse" % (
                     "up" if action["amount"] > 0 else "down", abs(action["amount"]),

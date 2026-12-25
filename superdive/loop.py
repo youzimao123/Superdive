@@ -179,6 +179,7 @@ def run_task(
     repeated_no_change_count = 0
     repeated_click_key: str | None = None
     repeated_click_count = 0
+    real_retry_used_keys: set[str] = set()
     done_guard_used = False
     failure_state: dict[str, Any] = {"counts": {}, "total": 0}
 
@@ -290,13 +291,80 @@ def run_task(
                             repeated_click_key = signature
                             repeated_click_count = 1
                         if repeated_click_count >= 2:
-                            return LoopResult(
-                                "loop", step - 1,
-                                "连续 %d 次点击同一位置（%s, %s）后画面没有变化或变化很小，已停止以免循环。"
-                                "可能点偏了，请检查后重试。"
-                                % (repeated_click_count, previous_action.get("x"), previous_action.get("y")),
-                                history, elapsed(),
-                            )
+                            retry_execute = getattr(executor, "execute_real_mouse", None)
+                            last_result = str(history[-1].get("result") or "") if history else ""
+                            already_real = "via real mouse" in last_result
+                            already_retried = signature in real_retry_used_keys
+                            if callable(retry_execute) and not already_real and not already_retried:
+                                real_retry_used_keys.add(signature)
+                                retry_started = time.monotonic()
+                                try:
+                                    retry_result = retry_execute(previous_action, frame, stop_event)
+                                except Exception as exc:
+                                    details = _failure_details(exc)
+                                    result = "ERROR: %s: %s" % (type(exc).__name__, exc)
+                                    _notify(on_step, step=step - 1, frame=next_frame,
+                                            action_raw=previous_action, action=previous_action,
+                                            result=result, error=str(exc), error_details=details,
+                                            retry=True, **timing_fields(0.0, retry_started))
+                                    history.append({"action": previous_action, "result": result,
+                                                    "error_details": details, "retry": True})
+                                    if stop_event.is_set():
+                                        return LoopResult("stopped", step - 1, "已急停", history, elapsed())
+                                    return LoopResult("error", step - 1,
+                                                      "真实鼠标重试失败：%s" % exc, history, elapsed())
+                                if stop_event.is_set():
+                                    return LoopResult("stopped", step - 1, "已急停", history, elapsed())
+                                _notify(on_step, step=step - 1, frame=next_frame,
+                                        action_raw=previous_action, action=previous_action,
+                                        result=retry_result, error=None, retry=True,
+                                        **timing_fields(0.0, retry_started))
+                                retry_note = "REAL-MOUSE RETRY: " + str(retry_result)
+                                history.append({"action": previous_action, "result": retry_note, "retry": True})
+                                # Give the UI an extra beat after the real click before judging it.
+                                retry_not_before = time.time() + max(0.45, float(settle_seconds)) + 0.35
+                                retry_frame = sampler.latest(after_seq=next_frame.index, timeout=6.0,
+                                                             not_before=retry_not_before)
+                                next_frame_not_before = None
+                                if retry_frame is None:
+                                    if stop_event.is_set():
+                                        return LoopResult("stopped", step - 1, "已急停", history, elapsed())
+                                    return LoopResult("error", step - 1,
+                                                      "真实鼠标重试后等待新画面超时", history, elapsed())
+                                if stop_event.is_set():
+                                    return LoopResult("stopped", step - 1, "已急停", history, elapsed())
+                                retry_changed = _screens_meaningfully_changed(
+                                    next_frame, retry_frame, previous_action)
+                                retry_obs = "[observation after real-mouse retry: %s]" % (
+                                    "screen changed" if retry_changed else "screen unchanged")
+                                history[-1]["result"] = (retry_note + " " + retry_obs).strip()
+                                if not retry_changed:
+                                    return LoopResult(
+                                        "loop", step - 1,
+                                        "同一位置连续 %d 次虚拟点击后画面没有明显变化（%s, %s），"
+                                        "改用真实鼠标重试一次仍没有变化，已停止。"
+                                        "可能点偏了，或控件无效；不再重试。"
+                                        % (repeated_click_count, previous_action.get("x"), previous_action.get("y")),
+                                        history, elapsed(),
+                                    )
+                                last_executed_action = previous_action
+                                last_observation_changed = True
+                                previous_action = None
+                                repeated_click_key = None
+                                repeated_click_count = 0
+                                repeated_no_change_key = None
+                                repeated_no_change_count = 0
+                                unchanged = False
+                                next_frame = retry_frame
+                            else:
+                                reason = "虚拟鼠标和真实鼠标都已试过，不再重试。" if (already_real or already_retried) else ""
+                                return LoopResult(
+                                    "loop", step - 1,
+                                    "连续 %d 次点击同一位置（%s, %s）后画面没有变化或变化很小，已停止以免循环。"
+                                    "%s可能点偏了，请检查后重试。"
+                                    % (repeated_click_count, previous_action.get("x"), previous_action.get("y"), reason),
+                                    history, elapsed(),
+                                )
                 else:
                     repeated_click_key = None
                     repeated_click_count = 0

@@ -193,6 +193,7 @@ class Activity(QWidget):
             if action.get("action") == "launch" and "focused window" not in str(event["result"]) and not preview:
                 description += "  ·  未确认窗口已置前"
         elapsed = event.get("step_seconds")
-        self.add(f"{event['step']:02d}", description, RED if error else GREEN,
-                 f"{elapsed:.1f} 秒" if elapsed is not None else "")
+        tag = "重试" if event.get("retry") else f"{event['step']:02d}"
+        self.add(tag, description, RED if error else GREEN,
+                f"{elapsed:.1f} 秒" if elapsed is not None else "")
         return description

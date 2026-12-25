@@ -100,6 +100,33 @@ class ActionTests(unittest.TestCase):
             self.assertIn("via real mouse", result)
             physical.assert_not_called()
 
+    def test_real_mouse_fallback_is_remembered_for_the_same_window(self):
+        from superdive.actions import WindowsExecutor
+
+        action = {"action": "click", "x": 10, "y": 20}
+        executor = WindowsExecutor.__new__(WindowsExecutor)
+        with patch("superdive.actions._WindowPointer") as pointer_cls, \
+                patch("superdive.actions._real_mouse_click") as real_click, \
+                patch("superdive.actions.time.sleep"):
+            pointer = pointer_cls.return_value
+            pointer.non_client = False
+            pointer.real_mouse = False
+            pointer.root = 777
+            pointer.target = {"process": "UnknownApp.exe", "class": "CustomControl"}
+            first = executor.execute(action, make_frame())
+            self.assertIn("via virtual mouse", first)
+            real_click.assert_not_called()
+            retry = executor.execute_real_mouse(action, make_frame())
+            self.assertIn("via real mouse fallback", retry)
+            real_click.assert_called_once_with(20, 40, 1)
+            self.assertEqual(pointer.send.call_count, 3)
+            real_click.reset_mock()
+            later = executor.execute(action, make_frame())
+            self.assertIn("via real mouse", later)
+            self.assertNotIn("fallback", later)
+            real_click.assert_called_once_with(20, 40, 1)
+            self.assertEqual(pointer.send.call_count, 3)
+
     def test_real_mouse_click_sends_absolute_move_and_button_events(self):
         from superdive.actions import (
             _MOUSEEVENTF_ABSOLUTE, _MOUSEEVENTF_LEFTDOWN, _MOUSEEVENTF_LEFTUP,

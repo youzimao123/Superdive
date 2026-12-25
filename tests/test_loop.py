@@ -89,6 +89,28 @@ class FakeExecutor:
         return "did " + action["action"]
 
 
+class RealMouseFallbackExecutor(FakeExecutor):
+    """Unknown app: virtual first; after an explicit retry, remember the window."""
+
+    def __init__(self):
+        super().__init__()
+        self.real_retry_calls = 0
+        self.learned = False
+
+    def execute(self, action, frame, stop_event=None):
+        if self.learned:
+            self.calls.append("real")
+            return "clicked screen via real mouse [UnknownApp.exe/CustomControl]"
+        self.calls.append("virtual")
+        return "clicked screen via virtual mouse [UnknownApp.exe/CustomControl]"
+
+    def execute_real_mouse(self, action, frame, stop_event=None):
+        self.real_retry_calls += 1
+        self.learned = True
+        self.calls.append("fallback-real")
+        return "clicked screen via real mouse fallback [UnknownApp.exe/CustomControl]"
+
+
 class ElevatedTargetExecutor(FakeExecutor):
     """Fails every click the way an elevated window does, after a wait can pass."""
 
@@ -270,6 +292,61 @@ class LoopTests(unittest.TestCase):
         self.assertEqual(result.steps, 2)
         self.assertEqual(executor.calls, ["click", "click"])
         self.assertIn("可能点偏了", result.message)
+
+    def test_two_unchanged_virtual_clicks_retry_once_with_real_mouse(self):
+        action = {"action": "click", "x": 5, "y": 6}
+        planner = ScriptedPlanner([action, action, {"action": "done", "summary": "clicked after retry"}])
+        executor = RealMouseFallbackExecutor()
+        events = []
+        result = run_task("task", planner, DigestSampler(["a", "a", "a", "b", "b"]),
+                          executor=executor, dry_run=False, max_steps=5, settle_seconds=0.0,
+                          on_step=events.append)
+        self.assertEqual(result.status, "done")
+        self.assertEqual(result.steps, 3)
+        self.assertEqual(executor.calls, ["virtual", "virtual", "fallback-real"])
+        self.assertEqual(executor.real_retry_calls, 1)
+        self.assertEqual(planner.calls, 3)
+        retries = [item for item in result.history if item.get("retry")]
+        self.assertEqual(len(retries), 1)
+        self.assertIn("observation after real-mouse retry: screen changed", retries[0]["result"])
+        self.assertTrue(any(event.get("retry") and event.get("step") == 2 for event in events))
+
+    def test_real_mouse_retry_that_also_does_nothing_stops_without_more_attempts(self):
+        action = {"action": "click", "x": 5, "y": 6}
+        planner = ScriptedPlanner([action, action, action, action])
+        executor = RealMouseFallbackExecutor()
+        result = run_task("task", planner, DigestSampler(["a", "a", "a", "a"]),
+                          executor=executor, dry_run=False, max_steps=5, settle_seconds=0.0)
+        self.assertEqual(result.status, "loop")
+        self.assertEqual(result.steps, 2)
+        self.assertEqual(executor.calls, ["virtual", "virtual", "fallback-real"])
+        self.assertEqual(executor.real_retry_calls, 1)
+        self.assertEqual(planner.calls, 2)
+        self.assertIn("真实鼠标重试一次仍没有变化", result.message)
+
+    def test_successful_retry_remembers_window_and_never_retries_again(self):
+        action = {"action": "click", "x": 5, "y": 6}
+        planner = ScriptedPlanner([action, action, action, action, {"action": "done", "summary": "never"}])
+        executor = RealMouseFallbackExecutor()
+        result = run_task("task", planner, DigestSampler(["a", "a", "a", "b", "b", "b", "b"]),
+                          executor=executor, dry_run=False, max_steps=6, settle_seconds=0.0)
+        self.assertEqual(result.status, "loop")
+        self.assertEqual(result.steps, 4)
+        self.assertEqual(executor.calls, ["virtual", "virtual", "fallback-real", "real", "real"])
+        self.assertEqual(executor.real_retry_calls, 1)
+        self.assertEqual(planner.calls, 4)
+        self.assertIn("虚拟鼠标和真实鼠标都已试过", result.message)
+
+    def test_real_mouse_is_not_used_when_virtual_click_changes_screen(self):
+        action = {"action": "click", "x": 5, "y": 6}
+        planner = ScriptedPlanner([action, {"action": "done", "summary": "done"}])
+        executor = RealMouseFallbackExecutor()
+        result = run_task("task", planner, DigestSampler(["a", "b", "b"]),
+                          executor=executor, dry_run=False, max_steps=3, settle_seconds=0.0)
+        self.assertEqual(result.status, "done")
+        self.assertEqual(result.steps, 2)
+        self.assertEqual(executor.calls, ["virtual"])
+        self.assertEqual(executor.real_retry_calls, 0)
 
     def test_done_is_rejected_once_when_last_action_left_screen_unchanged(self):
         planner = ScriptedPlanner([
