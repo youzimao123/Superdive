@@ -23,6 +23,7 @@ import threading
 import time
 from typing import Any, Callable, Iterator
 
+from .board import BoardError, draw_marks_to_svg
 from .capture import Frame
 from .config import DEFAULT_REALTIME_MODEL, DEFAULT_REALTIME_REGION
 from .planner import SYSTEM_PROMPT, PlannerError, parse_plan
@@ -56,6 +57,22 @@ Realtime tool mode:
   wait (0.5-1s) and verify on the next screenshot instead of immediately claiming done.
 - Coordinates must be written as proper JSON with BOTH keys, e.g. {"x": 305, "y": 194}.
   Never write {"x": 305, 194} or omit the y key; quote every key and separate every pair with a comma.
+- TEACHING / WHITEBOARD IN REALTIME (overrides the SVG instructions above for draw):
+  When the user asks to explain, annotate or draw on the screen, call computer_action with action "draw".
+  In realtime use "marks" (NOT "svg"): all numbers in marks are normalized 0..1000, same axes as click coordinates.
+  Each mark is an object with "type" plus fields:
+    circle: x, y, r  (r is in y-axis 0..1000 units; r=60 means 6% of screen height)
+    ellipse: x, y, rx, ry  (rx uses x-axis units, ry uses y-axis units)
+    line / arrow / underline: from_x, from_y, to_x, to_y
+    box: x, y, w, h  (top-left; w uses x-axis units, h uses y-axis units)
+    text: x, y, text, size  (x,y = top-left of the text label; size is y-axis 0..1000 units, usually 28-42; text at most 12 chars)
+    pen: points = [[x,y], ...]  (2..80 points for a freehand stroke)
+  A mark may also have "color": orange (default), blue, red, green or white.
+  Keep the board sparse: one circle/underline around the key expression, plus 1-4 short text labels or arrows in blank margins.
+  Do not write SVG labels over printed document text; put long explanations and steps in "note".
+  "note" is the dark explanation card (2-5 short sentences, <=700 chars), "title" is optional.
+  Optional "box": [x, y, width] in normalized 0..1000 places the explanation card in a blank area.
+  Default to ONE draw call per answer, then call done; omit note on later mark-only draws. To erase, call draw with clear:true and nothing else.
 """
 
 
@@ -70,7 +87,7 @@ _ACTION_PROPERTIES = {
     "action": _property(
         "string",
         "The next desktop action.",
-        enum=["click", "double_click", "move", "type", "key", "launch", "scroll", "drag", "wait", "done"],
+        enum=["click", "double_click", "move", "type", "key", "launch", "scroll", "drag", "wait", "draw", "done"],
     ),
     "x": _property("number", "Normalized x in 0..1000 for click/double_click/move/scroll (0=left edge, 1000=right edge)."),
     "y": _property("number", "Normalized y in 0..1000 for click/double_click/move/scroll (0=top edge, 1000=bottom edge)."),
@@ -85,6 +102,19 @@ _ACTION_PROPERTIES = {
     "to_y": _property("number", "Drag end y, normalized 0..1000."),
     "seconds": _property("number", "Wait duration in seconds (0..10)."),
     "summary": _property("string", "Short summary, for action done."),
+    "clear": _property("boolean", "For action draw: true wipes the whiteboard first; use alone to erase."),
+    "note": _property("string", "For action draw: short explanation card text, plain language, <=700 chars."),
+    "title": _property("string", "For action draw: optional short card title."),
+    "box": _property("array", "For action draw: optional [x, y, width] normalized 0..1000 for the explanation card.",
+                     items={"type": "number"}),
+    "marks": _property(
+        "array",
+        "For action draw in this realtime session: normalized 0..1000 marks instead of svg. "
+        "Types: circle(x,y,r) / ellipse(x,y,rx,ry) / line|arrow|underline(from_x,from_y,to_x,to_y) / "
+        "box(x,y,w,h) / text(x,y,text,size) / pen(points=[[x,y],...]). Optional color: orange(default),blue,red,green,white. "
+        "Keep marks sparse: 1 circle/underline plus a few short labels in blank space.",
+        items={"type": "object"},
+    ),
 }
 
 
@@ -94,7 +124,8 @@ TOOL_DEF = {
         "name": TOOL_NAME,
         "description": (
             "Execute exactly one next desktop action: click, type, key, launch, scroll, drag, "
-            "wait, move or done. Read the latest screenshot and supply x/y coordinates normalized to 0..1000."
+            "wait, move, draw or done. Read the latest screenshot and supply normalized 0..1000 coordinates. "
+            "Use draw with normalized marks and a note when the user asks you to explain or annotate the screen."
         ),
         "parameters": {
             "type": "object",
@@ -161,6 +192,25 @@ def _normalized_coords_to_frame(payload: dict[str, Any], frame: Frame) -> dict[s
             if value < 0 or value > 1000:
                 raise PlannerError("实时模型坐标 %s=%s 超出 0–1000 归一化范围" % (key, value))
             out[key] = round(value / 1000.0 * axis, 2)
+    if str(out.get("action") or "").strip().lower() == "draw":
+        box = out.get("box")
+        if box is not None:
+            if (not isinstance(box, (list, tuple)) or len(box) != 3
+                    or any(isinstance(v, bool) or not isinstance(v, (int, float)) for v in box)):
+                raise PlannerError("实时 draw 的 box 必须是 [x, y, 宽度] 三个 0–1000 数值")
+            values = [float(v) for v in box]
+            if any(v < 0 or v > 1000 for v in values) or values[2] <= 0:
+                raise PlannerError("实时 draw 的 box 必须使用 0–1000 归一化范围且宽度为正")
+            out["box"] = [round(values[0] / 1000.0 * frame.width, 2),
+                          round(values[1] / 1000.0 * frame.height, 2),
+                          round(values[2] / 1000.0 * frame.width, 2)]
+        marks = out.get("marks")
+        if marks is not None:
+            try:
+                out["svg"] = draw_marks_to_svg(marks, frame.width, frame.height)
+            except BoardError as exc:
+                raise PlannerError("实时 draw 的 marks 无效：%s" % exc) from exc
+            out.pop("marks", None)
     return out
 
 
@@ -168,7 +218,8 @@ def _brief_action(action: Any) -> str:
     if not isinstance(action, dict):
         return str(action)[:160]
     parts: list[str] = []
-    for key in ("action", "app", "x", "y", "text", "keys", "amount", "seconds", "from_x", "from_y", "to_x", "to_y"):
+    for key in ("action", "app", "x", "y", "text", "keys", "amount", "seconds",
+                "from_x", "from_y", "to_x", "to_y", "title", "note", "clear"):
         if key in action and action[key] not in (None, "", []):
             parts.append("%s=%s" % (key, json.dumps(action[key], ensure_ascii=False)))
     return " ".join(parts)[:320]

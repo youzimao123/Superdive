@@ -187,6 +187,59 @@ class QwenRealtimePlannerTests(unittest.TestCase):
         planner.close()
         self.assertTrue(session.closed)
 
+    def test_realtime_draw_marks_and_box_use_normalized_coordinates(self):
+        events = [
+            {"type": "session.created"},
+            {"type": "session.updated", "session": {}},
+            {"type": "response.created", "response": {"id": "r-draw"}},
+            tool_done("call_draw", {
+                "thought": "Explain and circle the formula",
+                "action": "draw",
+                "title": "质能方程",
+                "note": "这个公式说明质量和能量可以互相转化。",
+                "box": [500, 300, 400],
+                "marks": [
+                    {"type": "circle", "x": 300, "y": 300, "r": 80},
+                    {"type": "arrow", "from_x": 500, "from_y": 400, "to_x": 420, "to_y": 350, "color": "blue"},
+                    {"type": "text", "x": 600, "y": 150, "text": "质量 m", "size": 32, "color": "blue"},
+                ],
+            }),
+            {"type": "response.done", "response": {"id": "r-draw", "output": []}},
+        ]
+        planner, session = self.make_planner(events)
+        frame = make_frame()  # 1920 x 1200 in this test; Qwen receives a resized image.
+        raw = planner.plan("讲一下这个公式", frame, [], dry_run=False)
+        self.assertEqual(raw["action"], "draw")
+        self.assertNotIn("marks", raw)
+        self.assertAlmostEqual(raw["box"][0], 960.0)
+        self.assertAlmostEqual(raw["box"][1], 360.0)
+        self.assertAlmostEqual(raw["box"][2], 768.0)
+        action = normalize_action(raw)
+        self.assertEqual(action["action"], "draw")
+        self.assertIn("质量 m", action["svg"])
+        self.assertIn('<ellipse cx="576.00" cy="360.00" rx="96.00" ry="96.00"', action["svg"])
+        self.assertIn("<polygon", action["svg"])
+        self.assertIn('fill-opacity="0.93"', action["svg"])
+        update = session.named("update_session")[0]
+        props = update["tools"][0]["function"]["parameters"]["properties"]
+        self.assertIn("draw", props["action"]["enum"])
+        self.assertIn("marks", props)
+        self.assertIn("clear", props)
+        self.assertIn("marks", update["instructions"])
+        planner.close()
+
+    def test_realtime_draw_marks_out_of_range_requests_normalized_retry(self):
+        from superdive.planner import PlannerError
+        from superdive.realtime import _normalized_coords_to_frame
+
+        with self.assertRaises(PlannerError) as ctx:
+            _normalized_coords_to_frame({
+                "action": "draw", "note": "说明",
+                "marks": [{"type": "circle", "x": 1500, "y": 300, "r": 50}],
+            }, make_frame())
+        self.assertIn("归一化", str(ctx.exception))
+        self.assertIn("0–1000", str(ctx.exception))
+
     def test_text_only_reply_is_a_clear_error(self):
         events = [
             {"type": "session.updated", "session": {}},

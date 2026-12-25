@@ -4,17 +4,17 @@
 
 适合做浏览器搜索、在 WPS / Word / 记事本里写内容、整理文件、查看下载文件夹这类「看着屏幕一步步点」的活。读到看不懂的公式或页面时，也可以直接说“讲一下这个公式”，它会用透明画板在屏幕上写字、画圈/箭头和简图，并弹出说明卡片，不改你的文档。项目还在早期，是公开测试版。
 
-[下载 Windows 版本](https://github.com/youzimao123/Superdive/releases/tag/v0.6.0) · [查看源码](https://github.com/youzimao123/Superdive) · [MIT 许可证](LICENSE)
+[下载 Windows 版本](https://github.com/youzimao123/Superdive/releases/tag/v0.6.1) · [查看源码](https://github.com/youzimao123/Superdive) · [MIT 许可证](LICENSE)
 
 ![Superdive 主窗口](docs/screenshot.png)
 
 ![AI 在透明画板上讲解公式](docs/whiteboard-demo.jpg)
 
-真实模型实测：读到屏幕上的质能方程后，在透明画板上圈出公式、在空白处写符号说明，并弹出文字卡片；原文档内容没有改变。
+真实千问实时模型实测：读到屏幕上的质能方程后，圈出公式中的 m、用箭头和短标签说明每个符号，并弹出文字卡片；原文档内容没有改变。
 
 ## 下载后怎么用（三步）
 
-1. 打开 [Releases](https://github.com/youzimao123/Superdive/releases/tag/v0.6.0)，下载 `Superdive-v0.6.0-win64.zip`，解压到任意文件夹。`Superdive.exe` 和 `_internal` 要保持在同一层，不要只拷走 exe。
+1. 打开 [Releases](https://github.com/youzimao123/Superdive/releases/tag/v0.6.1)，下载 `Superdive-v0.6.1-win64.zip`，解压到任意文件夹。`Superdive.exe` 和 `_internal` 要保持在同一层，不要只拷走 exe。
 2. 双击 `Superdive.exe`。第一次可以选「离线演示」熟悉界面（不会操作电脑）；要真的操作，点「模型设置」填入你自己的视觉模型 API Key（支持 OpenAI 兼容接口、千问实时等）。
 3. 输入任务，先用「预览」看模型建议的下一步；确认没问题再切「执行」。第一次真实执行会弹出一次授权，允许后它才会看屏、动鼠标和键盘。随时连按两次 `Esc` 急停。
 
@@ -47,7 +47,8 @@
 - **标题栏/边框点击与防误点（v0.5.4）**：`click` / `double_click` 落在被操作窗口的标题栏或可调整边框时不再报错：单击把该窗口激活到前面，双击标题栏最大化/还原；标题栏按钮（最小化/最大化/关闭）和滚动条仍保留原限制，会给出明确错误。相同位置的点击连续出现两次、但画面只有焦点框或光标闪烁之类的小变化时，也会按“可能点偏了”停止，不再一直空点。失败时会在运行目录保存 `failure-*.png`，用红圈标出尝试点击的位置；步骤日志里会写 `failure_screenshot` 文件名。
 - **Windows 设置/现代应用真实鼠标兜底（v0.5.5）**：Windows 设置这类 UWP/XAML 窗口不响应虚拟窗口消息，所以点击和滚动遇到 `SystemSettings.exe` / `ApplicationFrameHost.exe` / `ApplicationFrameWindow` / `Windows.UI.Core.CoreWindow` / WinUI 窗口时，会自动改用系统真实鼠标事件（会移动鼠标指针）；记事本、WPS、资源管理器等默认使用不移动指针的虚拟鼠标。`launch("Windows Settings" / "设置")` 现在直接走 `ms-settings:`，不会再误匹配 File Converter Settings。点击结果里会带 `via real mouse` 或 `via virtual mouse` 以及目标进程/窗口类型，方便排查。
 - **通用真实鼠标兜底（v0.5.6）**：没认出来的普通窗口，同一个位置连续两次虚拟点击都没有明显画面变化时，不再直接停下：用真实鼠标在同一位置重试一次，并多等约 0.8 秒再判断；如果仍没有变化就停止并提示可能点偏或控件无效，不会无限重试。重试成功后，本次任务里该窗口后续点击/滚动直接用真实鼠标；Windows 设置/UWP/WinUI 仍从第一次就用真实鼠标。重试会在运行记录里标成“重试”，步骤日志里带 `retry: true`。
-- **透明讲解画板（v0.6.0）**：普通 DeepSeek/OpenAI 兼容 Chat 在读到“讲一下这个公式”“标一下这里”“这里什么意思”这类指令时，可以输出 `draw` 动作：在现有透明观察层上叠加 SVG 粉笔板书（圈、下划线、箭头、曲线、坐标草图、文字标签）和一个深色说明卡片（`note`、`title`、可选位置 `box`）。可以分多步 `draw` 逐层补充，`draw` 只带 `clear:true` 可擦除。画板只画在 Superdive 的叠加层上，不点击、不输入、不移动真实鼠标、不改文献本体；讲解结束后画板会留着让你看，继续追问会带上上一轮讲解记录（最近 4 轮）；点“新任务”或说“擦掉”清空。模型看到的截图不包含画板（`WDA_EXCLUDEFROMCAPTURE`），不会把标注误当成界面按钮。第一版支持普通 Chat 模型，离线演示与千问实时暂未接入 `draw`；白板没有手写动画、交互式擦除和完整 LaTeX 排版。
+- **透明讲解画板（v0.6.0）**：普通 DeepSeek/OpenAI 兼容 Chat 在读到“讲一下这个公式”“标一下这里”“这里什么意思”这类指令时，可以输出 `draw` 动作：在现有透明观察层上叠加 SVG 粉笔板书（圈、下划线、箭头、曲线、坐标草图、文字标签）和一个深色说明卡片（`note`、`title`、可选位置 `box`）。可以分多步 `draw` 逐层补充，`draw` 只带 `clear:true` 可擦除。画板只画在 Superdive 的叠加层上，不点击、不输入、不移动真实鼠标、不改文献本体；讲解结束后画板会留着让你看，继续追问会带上上一轮讲解记录（最近 4 轮）；点“新任务”或说“擦掉”清空。模型看到的截图不包含画板（`WDA_EXCLUDEFROMCAPTURE`），不会把标注误当成界面按钮。v0.6.0 先支持普通 Chat，v0.6.1 已接入千问实时；离线演示暂未接入 `draw`；白板没有手写动画、交互式擦除和完整 LaTeX 排版。
+- **千问实时接入画板（v0.6.1）**：千问实时工具新增 `draw`，用 `marks` 数组（circle / ellipse / line / arrow / underline / box / text / pen）和 0–1000 归一化坐标；说明框 `box` 也按归一化换算。程序把标注转换成与 Chat 相同的 SVG 白板（保留贴纸文字底板/描边），支持 `clear`、`note`、`title`。真实千问实时模型对测试公式返回一次 `draw` + `done`：圈出 m、用箭头和彩色短标签说明 E / m / c²，右上说明框 60 字；渲染检查正常。离线演示仍未接入。
 - **日志与计时**：每一步的动作、结果、截图尺寸、`model_seconds` / `step_seconds` / 流式 timing 写进 `runs/<时间>-毫秒/steps.jsonl`；失败步骤还包含 `error_details`（`kind`、`hint`、`target`、`winerror`）；运行目录的 `run.json` 记录任务、模型、预览模式、开始时间和版本。主窗口运行记录每步末尾显示 `[5.2s]`。截图默认不存盘，`--keep-frames` 才保存 JPEG。
 - **离线可测**：自带 `mock` 规划器和本地 mock HTTP 服务，不填 API Key 也能验证整条链路。
 - **主窗口**。点击任务示例填入草稿，可继续编辑。按 `Ctrl+Enter` 提交。切到「运行记录」可查看当前步骤并打开日志文件夹。
@@ -229,7 +230,7 @@ SUPERDIVE_REALTIME_API_KEY=sk-你的百炼Key
 - 离线 mock live：`wait → done` 两步循环，日志与退出码正常。
 - HTTP 路径：本地 mock 模型收到两次带 `image_url` 的请求，模型回复被解析并执行到 `done`。
 - 真实输入自测：SendInput 点击自测窗口按钮成功；Unicode 输入 `hello Superdive 你好` 成功；`Ctrl+A` 全选后替换为 `hotkey works 快捷键正常` 成功。
-- v0.5.0 的 67 项单元测试通过，含 6 项新增界面回归测试；v0.5.1 新增 4 项失败诊断/早停单测后共 72 项全部通过；v0.5.2 新增 5 项断句/连续对话单测后共 77 项全部通过；v0.5.3 新增 2 项输出预算/截断提示单测后共 79 项全部通过；v0.5.4 新增 4 项标题栏点击、重复空点早停与失败截图单测后共 83 项全部通过；v0.5.5 新增 4 项 Windows 设置真实鼠标/启动匹配单测后共 87 项全部通过，ruff 与 Qt GUI 冒烟也通过。 v0.5.6 新增 5 项通用虚拟点击失败后的真实鼠标重试/窗口记忆单测后共 92 项全部通过，ruff 与 Qt GUI 冒烟也通过。 v0.6.0 新增 11 项白板渲染/绘制校验/说明上下文单测后共 103 项全部通过，ruff 与 GUI 冒烟也通过。
+- v0.5.0 的 67 项单元测试通过，含 6 项新增界面回归测试；v0.5.1 新增 4 项失败诊断/早停单测后共 72 项全部通过；v0.5.2 新增 5 项断句/连续对话单测后共 77 项全部通过；v0.5.3 新增 2 项输出预算/截断提示单测后共 79 项全部通过；v0.5.4 新增 4 项标题栏点击、重复空点早停与失败截图单测后共 83 项全部通过；v0.5.5 新增 4 项 Windows 设置真实鼠标/启动匹配单测后共 87 项全部通过，ruff 与 Qt GUI 冒烟也通过。 v0.5.6 新增 5 项通用虚拟点击失败后的真实鼠标重试/窗口记忆单测后共 92 项全部通过，ruff 与 Qt GUI 冒烟也通过。 v0.6.0 新增 11 项白板渲染/绘制校验/说明上下文单测后共 103 项全部通过，ruff 与 GUI 冒烟也通过。 v0.6.1 新增 4 项千问实时 marks/坐标转换单测后共 107 项全部通过，ruff 与 GUI 冒烟也通过。
 - 静态检查（v0.4.1 起）：`.venv\Scripts\python.exe -m ruff check superdive tests tools` 全部通过；`pyproject.toml` 定义 E4/E7/E9/F 基础规则，`.[dev]` 可选安装 ruff。
 - 真实模型单步预览：当前配置的 `gpt-6.1-terra` 对「打开WPS」返回 `{"action":"launch","app":"WPS Office"}`；本机开始菜单解析出 `WPS Office.lnk`。
 - M2 真实延迟探针（2026-12-24，`tools/latency_probe.py`，任务「打开浏览器并搜索 deep seek」，DRY-RUN，每次仅 1 次采样）：1920 宽流式 5.36s vs 非流式 5.72s；1280 宽流式 6.53s vs 非流式 5.17s；流式 `ttfb_seconds` 约 5.16s，首 token 几乎等于整段完成。另测 `gpt-5.6-terra` 流式 5.03s、`gpt-6.1-sol` 5.51s。结论：**该端点主要是约 5 秒的首 token 等待，降分辨率或换同端点模型都没显著变快**；保留 1920 宽以维持图标识别准确度，流式仅作兼容与小幅收益。
@@ -244,6 +245,7 @@ SUPERDIVE_REALTIME_API_KEY=sk-你的百炼Key
 - v0.3.3 真实复测（`runs/20261224-172152`，CLI live，任务「打开豆包发你好」）：7 步、20.0s；launch 豆包 → 点输入框 → 输入“你好” → press enter → wait 0.5s → wait 0.8s → 确认回复后 done；最终截图 `runs/20261224-172152/step-07.jpg` 看到新一条用户“你好”和豆包回复。循环保护/结果验证没有误伤正常任务；此轮模型主动等待并确认，未实际触发 done 守卫的拒绝分支（拒绝与重试路径由单测覆盖）。
 - 专属网关验证（2026-12-24）：填入 `SUPERDIVE_REALTIME_WORKSPACE=ws-你的业务空间ID` 后实际 WebSocket 地址是 `wss://ws-你的业务空间ID.cn-beijing.maas.aliyuncs.com/api-ws/v1/realtime?model=qwen3.8-omni-flash-realtime`；关闭自动轮换（`max_turns_per_session=20`）后，第 1–8 轮 `wait` 正常，第 9 轮同样报 `Turn queue overflow: capacity=8`。**专属网关不能消除 8 轮上限，自动轮换保留**；Workspace ID 配置有效，会使用专属网关，但长任务仍以最近 6 步摘要续接。
 - v0.3.4 真实取消：用真实千问实时会话在模型响应生成中按停止，`stop_event` 触发 `response.cancel` 后 **0.11s** 退出，planner 报“已取消当前模型响应”，`run_task` 在停止事件下记为 `stopped`；较早按停止（尚未收到 `response.created`）时不再触发服务端 `Cannot cancel response before response.created`，会在 `response.created` 到达后取消并约 1.8s 退出。
+- v0.6.1 千问实时画板：`QwenRealtimePlanner` 的 action enum 加入 `draw`，新增 `marks/note/title/box/clear` 工具字段；实时指令覆盖坐标为归一化 0–1000，使用 `marks` 而非 `svg`；`_normalized_coords_to_frame` 将 marks 转成通用 SVG（circle/ellipse/line/arrow/underline/box/text/pen），同时换算 `box`，非法坐标触发重试。真实 `qwen3.8-omni-flash-realtime` 对 1280×800 合成公式页返回 draw（note 60 字、SVG 1939 字符）+ done；渲染后圆圈、箭头、彩色标签与右上说明框清晰，无正文覆盖。新增 4 项单测，共 107 项通过，ruff 与 GUI 冒烟通过。
 - v0.6.0 透明讲解画板：新增 `draw` 动作和 `board.py` SVG 白名单/清理；`ObservationOverlay` 用 QtSvg 渲染矢量粉笔层，叠加可换行的深色说明卡片，任务结束保留白板、`clear:true` 擦除；GUI 把最近 4 轮讲解接到后续指令；提示词支持圈公式、拉箭头、写短推导、画草图，并在历史里省略大段 SVG；普通 Chat 路径支持，离线演示与千问实时暂未支持。真实 DeepSeek 视觉模型对自带的合成公式页面返回了一次 `draw` + `done`，实际渲染检查了圆圈、空白处标签、说明卡片与中文。新增 11 项单测（共 103 项）、ruff、GUI 冒烟通过，并用示例板书实际渲染预览检查文字/卡片/圆圈。
 - v0.5.6 通用真实鼠标兜底：同一位置连续两次虚拟点击都没明显变化时，真实鼠标只重试一次并额外等约 0.8 秒；成功则本次任务记住这个窗口，后续点击/滚动直接用真实鼠标；仍无变化则停止并提示虚拟和真实鼠标都已试过。运行记录用“重试”行、日志用 `retry: true` 标记。新增 5 项单测，共 92 项通过，ruff 与 GUI 冒烟通过。
 - v0.5.5 Windows 设置点击：识别 `SystemSettings.exe`、`ApplicationFrameHost.exe`、`ApplicationFrameWindow`、`Windows.UI.Core.CoreWindow` 和 WinUI 窗口，对这些现代窗口的点击/滚动自动改用真实鼠标事件，普通软件仍用虚拟鼠标。`launch("Windows Settings"/"设置")` 直接走 `ms-settings:`，不再误匹配 File Converter Settings。真实 Windows 11 设置窗口验证：`_click(548, 435)` 返回 `via real mouse [SystemSettings.exe/ApplicationFrameWindow]`，UI 树从主页切到“系统组件/有效释放存储空间”等系统页内容。87 项单测、ruff、GUI 冒烟通过。
@@ -267,7 +269,7 @@ SUPERDIVE_REALTIME_API_KEY=sk-你的百炼Key
 - 把每步约 5 秒的模型首 token 等待压下去：Chat 路径的同一端点/模型无显著改进；v0.3.0 实时路径首步约 2.9–3.5s、后续约 0.8–1.5s，已显著更快，但后续的连续推帧/流式多动作/边说边做语音还没做。
 - 实时模式的长任务稳定性：单会话 8 轮硬上限用“轮换 + 最近 6 步摘要”规避，已验证 11 轮 wait 任务；尚未验证轮换后的复杂任务、多个应用、长文本输入，以及 `Turn queue overflow` 在摘要轮换前偶发时的自动重试。
 - 画面变化检测只看整屏缩略图差异，不做 OCR/语义验收；若任务本来就不改变屏幕（如复制到剪贴板）而模型重复同一动作，可能被循环保护提前停止；此时重新发起任务即可。提前 `done` 的守卫是“最后一步画面没变时拒绝第一次 done”，并不能证明消息真的送达，只迫使模型再看一帧。
-- 透明讲解画板的千问实时接入、手写笔画动画、交互式擦除和完整 LaTeX 排版还没做；白板标注依赖模型自己判断坐标，可能画偏或遮住内容。
+- 透明讲解画板的离线演示示例、手写笔画动画、交互式擦除和完整 LaTeX 排版还没做；白板标注依赖模型自己判断坐标，可能画偏或遮住内容。
 - 不接受虚拟鼠标消息的应用兼容性。
 - 多显示器、负坐标、不同 DPI 组合、管理员窗口。
 - 连续视频流和其余 Skydive 对齐项见 [docs/ROADMAP.md](docs/ROADMAP.md)。

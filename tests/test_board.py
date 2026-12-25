@@ -5,7 +5,7 @@ import unittest
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QApplication
 
-from superdive.board import BoardError, MAX_BOARD_ELEMENTS, sanitize_svg
+from superdive.board import BoardError, MAX_BOARD_ELEMENTS, draw_marks_to_svg, sanitize_svg
 from superdive.capture import Frame
 from superdive.overlay import ObservationOverlay
 
@@ -63,6 +63,41 @@ class BoardSanitizerTests(unittest.TestCase):
             sanitize_svg(too_many)
         with self.assertRaises(BoardError):
             sanitize_svg("<svg><path d='" + ("M0 0 " * 6000) + "'/></svg>")
+
+    def test_realtime_marks_are_converted_with_normalized_coordinates(self):
+        marks = [
+            {"type": "circle", "x": 500, "y": 500, "r": 80, "color": "orange"},
+            {"type": "arrow", "from_x": 650, "from_y": 500, "to_x": 580, "to_y": 450, "color": "blue"},
+            {"type": "text", "x": 700, "y": 250, "text": "质量 m", "size": 32, "color": "blue"},
+            {"type": "pen", "points": [[100, 800], [200, 720], [300, 700]], "color": "green"},
+            {"type": "box", "x": 50, "y": 100, "w": 200, "h": 100},
+        ]
+        cleaned = sanitize_svg(draw_marks_to_svg(marks, 1280, 800))
+        self.assertIn('<ellipse cx="640.00" cy="400.00" rx="64.00" ry="64.00"', cleaned)
+        self.assertIn("<polygon", cleaned)
+        self.assertIn("质量 m", cleaned)
+        self.assertIn("<path", cleaned)
+        self.assertIn("<rect", cleaned)
+        self.assertIn('fill-opacity="0.93"', cleaned)
+        self.assertNotIn("viewBox", cleaned)
+
+    def test_realtime_marks_reject_bad_input(self):
+        bad = (
+            [],
+            [{"type": "text", "x": 1, "y": 2, "text": ""}],
+            [{"type": "circle", "x": 1001, "y": 100, "r": 20}],
+            [{"type": "circle", "x": 100, "y": 100, "r": 0}],
+            [{"type": "arrow", "from_x": 1, "from_y": 1, "to_x": 2000, "to_y": 2000}],
+            [{"type": "pen", "points": [[1, 2]]}],
+            [{"type": "text", "x": 100, "y": 100, "text": "x" * 81}],
+            [{"type": "unknown", "x": 100, "y": 100}],
+            [{"type": "circle", "x": 100, "y": 100, "r": 20, "color": "pink"}],
+            [{"type": "circle", "x": 100, "y": 100, "r": 20}] * 41,
+        )
+        for marks in bad:
+            with self.subTest(marks=marks):
+                with self.assertRaises(BoardError):
+                    draw_marks_to_svg(marks, 1280, 800)
 
 
 class OverlayBoardTests(unittest.TestCase):

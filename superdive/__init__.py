@@ -1,3 +1,3 @@
 """Superdive — a Windows-first quasi-realtime desktop computer-use agent."""
 
-__version__ = "0.6.0"
+__version__ = "0.6.1"
