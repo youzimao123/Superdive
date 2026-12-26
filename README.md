@@ -4,7 +4,7 @@
 
 适合做浏览器搜索、在 WPS / Word / 记事本里写内容、整理文件、查看下载文件夹这类「看着屏幕一步步点」的活。读到看不懂的公式或页面时，也可以直接说“讲一下这个公式”，它会用透明画板在屏幕上写字、画圈/箭头和简图，并弹出说明卡片，不改你的文档。项目还在早期，是公开测试版。
 
-[下载已发布的 Windows v0.8.2](https://github.com/youzimao123/Superdive/releases/tag/v0.8.2) · [查看源码](https://github.com/youzimao123/Superdive) · [MIT 许可证](LICENSE)
+[下载已发布的 Windows v0.8.3](https://github.com/youzimao123/Superdive/releases/tag/v0.8.3) · [查看源码](https://github.com/youzimao123/Superdive) · [MIT 许可证](LICENSE)
 
 ![Superdive 主窗口](docs/screenshot.png)
 
@@ -18,7 +18,9 @@
 
 **v0.8.2 防重复与意图显示**：检测到同一组 2–4 步操作来回重复 3 次（例如在 Edge 和 WPS 之间反复点击，或上下滚动），会立即停止并说明发生了什么；输入文字、按键、打开窗口等有进展的动作会打断这个计数。运行条现在先显示“想：<模型意图>”再显示具体动作，模型也被要求在中文任务里用中文写意图；自动重新观察时会显示“正在重新观察”，而不是看上去像真的点了。
 
-以下功能适用于 v0.8.2 窗口版。
+**v0.8.3 修复 WPS 选区/焦点误判暂停**：在 WPS 里全选改写时，选中全文会让应用内部窗口或焦点句柄切换，旧检查把它误当成“切到别的应用”，导致 `Delete` 前反复暂停。现在同一应用内的窗口、面板、选区工具栏或焦点切换会先自动重新观察再继续；只有前台进程真的换成别的应用才暂停。
+
+以下功能适用于 v0.8.3 窗口版。
 
 | 想做什么 | 操作 |
 |---|---|
@@ -34,7 +36,7 @@
 
 ## 下载后怎么用（三步）
 
-1. 打开 [Releases](https://github.com/youzimao123/Superdive/releases/tag/v0.8.2)，下载 `Superdive-v0.8.2-win64.zip`，解压到任意文件夹。`Superdive.exe` 和 `_internal` 要保持在同一层，不要只拷走 exe。
+1. 打开 [Releases](https://github.com/youzimao123/Superdive/releases/tag/v0.8.3)，下载 `Superdive-v0.8.3-win64.zip`，解压到任意文件夹。`Superdive.exe` 和 `_internal` 要保持在同一层，不要只拷走 exe。
 2. 双击 `Superdive.exe`。第一次可以选「离线演示」熟悉界面（不会操作电脑）；要真的操作，点「模型设置」填入你自己的视觉模型 API Key（支持 OpenAI 兼容接口、千问实时等）。
 3. 输入任务，先用「预览」看模型建议的下一步；确认没问题再切「执行」。在线预览也会把任务和截图发给所选模型。第一次执行前会请求控制授权。随时连按两次 `Esc` 急停。
 
@@ -268,6 +270,8 @@ SUPERDIVE_REALTIME_API_KEY=sk-你的百炼Key
 - v0.3.3 真实复测（`runs/20261224-172152`，CLI live，任务「打开豆包发你好」）：7 步、20.0s；launch 豆包 → 点输入框 → 输入“你好” → press enter → wait 0.5s → wait 0.8s → 确认回复后 done；最终截图 `runs/20261224-172152/step-07.jpg` 看到新一条用户“你好”和豆包回复。循环保护/结果验证没有误伤正常任务；此轮模型主动等待并确认，未实际触发 done 守卫的拒绝分支（拒绝与重试路径由单测覆盖）。
 - 专属网关验证（2026-12-24）：填入 `SUPERDIVE_REALTIME_WORKSPACE=ws-你的业务空间ID` 后实际 WebSocket 地址是 `wss://ws-你的业务空间ID.cn-beijing.maas.aliyuncs.com/api-ws/v1/realtime?model=qwen3.8-omni-flash-realtime`；关闭自动轮换（`max_turns_per_session=20`）后，第 1–8 轮 `wait` 正常，第 9 轮同样报 `Turn queue overflow: capacity=8`。**专属网关不能消除 8 轮上限，自动轮换保留**；Workspace ID 配置有效，会使用专属网关，但长任务仍以最近 6 步摘要续接。
 - v0.3.4 真实取消：用真实千问实时会话在模型响应生成中按停止，`stop_event` 触发 `response.cancel` 后 **0.11s** 退出，planner 报“已取消当前模型响应”，`run_task` 在停止事件下记为 `stopped`；较早按停止（尚未收到 `response.created`）时不再触发服务端 `Cannot cancel response before response.created`，会在 `response.created` 到达后取消并约 1.8s 退出。
+- v0.8.3 修复同应用焦点误判：前台窗口 PID 相同但顶层窗口或焦点子控件变化时，不再当成“切换应用”直接暂停；输入/按键会重新观察后再继续，鼠标动作则结合目标区域变化判断。前台进程真的改变才暂停。覆盖 WPS 全选后 `Delete` 被反复拦下的场景。
+- v0.8.2 防重复与意图显示：循环守卫新增 2–4 步“来回重复 3 次”检测（点击/双击/滚动/拖动；滚动按方向归一化），触发后以 `loop` 停止并说明重复类型；输入、按键、打开窗口等有进展的动作会清空循环窗口。运行条先显示“想：… · 动作”，提示词要求 thought 跟随用户语言并禁止 ping-pong。新增 4 项单测，共 141 项通过。
 - v0.8.1 修复目标检查误报：相同前台窗口内的页面加载、焦点高亮和地址栏联想不再直接暂停，改为丢弃陈旧动作、自动重新观察并重新规划（最多连续 2 次，之后才暂停）；输入/按键仍核对输入焦点。鼠标动作不再被 Superdive 自身输入框的焦点交还或旧焦点子控件误拦；只有前台窗口真的切换才立即暂停。目标框改用强差异阈值，忽略悬停/光标闪烁。新增 5 项单测，共 137 项通过。
 - v0.8.0 接管与改口：执行中可点「改要求」或按全局唤起快捷键暂停，暂停后输入新要求、留空则按原要求继续；快捷键暂停会清空输入框避免旧任务文字误入。停止/暂停把本轮（含第一轮和部分输入）写回任务线程，停止后须主动点「接着做」，不自动恢复。长输入每字符检查停止与焦点，拖动/组合键中途停止会释放按键；执行前重新核对窗口、焦点和目标区域，旧模型回复不能驱动动作。状态区分「已完成」「等你确认」「遇到阻碍」「结果待核实」；模型标记或本地规则命中的敏感动作需逐次确认，CLI 遇到确认即停止。新增 18 项单测，共 132 项通过；ruff、Windows GUI 冒烟通过；尚未做在线模型测速与真人语音测试。
 - v0.7.0 连续任务与长上下文：新增 `superdive/thread.py`（`TaskThread`：原目标、最近 12 轮、最近 24 步紧凑动作历史、任务档案、约 16k token 文本预算）；`run_task` 新增 `initial_history`，Chat `history_limit` 从 4 提到 24；TopBar 新增「继续任务」按钮和“新任务（清空连续上下文）”菜单项；GUI 用统一线程替换白板专用的最近 4 轮 `_explanation_turns`，`_finish` 追加本轮摘要与最近 24 步，`run.json` 写 `thread_id/turn/continued`；Chat 续接注入线程上下文与最近步骤，千问实时只注入线程摘要；连续语音与透明讲解都走同一线程。新增 7 项单测，共 114 项通过，ruff 与 GUI 冒烟通过。

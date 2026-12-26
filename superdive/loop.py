@@ -225,7 +225,7 @@ def _target_issue(before: Frame, now: Frame, action: dict[str, Any]) -> str | No
     if before.focus != now.focus:
         if before.focus is None or now.focus is None:
             return "window"
-        if before.focus.window != now.focus.window or before.focus.pid != now.focus.pid:
+        if before.focus.pid != now.focus.pid:
             # Submitting from Superdive's own entry hands the foreground back
             # to the target window.  For mouse input that handoff is harmless;
             # for typing/keys, re-observe before trusting a different focus.
@@ -236,8 +236,12 @@ def _target_issue(before: Frame, now: Frame, action: dict[str, Any]) -> str | No
                     return "control"
             else:
                 return "window"
-        elif before.focus.control != now.focus.control and action["action"] in ("type", "key"):
-            return "control"
+        elif (before.focus.window != now.focus.window or before.focus.control != now.focus.control):
+            # WPS and other editors create/swap internal top-level windows,
+            # selection toolbars and focus handles while staying the same
+            # application.  That must re-observe, not look like an app switch.
+            if action["action"] in ("type", "key"):
+                return "control"
     if before.digest == now.digest:
         return None
     if action["action"] in ("type", "key"):

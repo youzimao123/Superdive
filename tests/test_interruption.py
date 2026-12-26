@@ -260,6 +260,12 @@ class InterruptionTests(unittest.TestCase):
                           {"action": "type", "text": "x"}),
             "control",
         )
+        same_app_other_panel = InputFocus(77, 88, 12)
+        panel = jpeg_frame(base, 5, same_app_other_panel)
+        self.assertEqual(
+            _target_issue(before, panel, {"action": "key", "keys": ["delete"]}), "control",
+        )
+        self.assertIsNone(_target_issue(before, panel, {"action": "click", "x": 100, "y": 90}))
 
     def test_hover_tint_and_caret_are_not_strong_target_changes(self):
         base = Image.new("RGB", (320, 180), "white")
