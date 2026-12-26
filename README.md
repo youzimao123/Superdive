@@ -4,7 +4,7 @@
 
 适合做浏览器搜索、在 WPS / Word / 记事本里写内容、整理文件、查看下载文件夹这类「看着屏幕一步步点」的活。读到看不懂的公式或页面时，也可以直接说“讲一下这个公式”，它会用透明画板在屏幕上写字、画圈/箭头和简图，并弹出说明卡片，不改你的文档。项目还在早期，是公开测试版。
 
-[下载 Windows 版本](https://github.com/youzimao123/Superdive/releases/tag/v0.6.1) · [查看源码](https://github.com/youzimao123/Superdive) · [MIT 许可证](LICENSE)
+[下载 Windows 版本](https://github.com/youzimao123/Superdive/releases/tag/v0.7.0) · [查看源码](https://github.com/youzimao123/Superdive) · [MIT 许可证](LICENSE)
 
 ![Superdive 主窗口](docs/screenshot.png)
 
@@ -14,9 +14,11 @@
 
 ## 下载后怎么用（三步）
 
-1. 打开 [Releases](https://github.com/youzimao123/Superdive/releases/tag/v0.6.1)，下载 `Superdive-v0.6.1-win64.zip`，解压到任意文件夹。`Superdive.exe` 和 `_internal` 要保持在同一层，不要只拷走 exe。
+1. 打开 [Releases](https://github.com/youzimao123/Superdive/releases/tag/v0.7.0)，下载 `Superdive-v0.7.0-win64.zip`，解压到任意文件夹。`Superdive.exe` 和 `_internal` 要保持在同一层，不要只拷走 exe。
 2. 双击 `Superdive.exe`。第一次可以选「离线演示」熟悉界面（不会操作电脑）；要真的操作，点「模型设置」填入你自己的视觉模型 API Key（支持 OpenAI 兼容接口、千问实时等）。
 3. 输入任务，先用「预览」看模型建议的下一步；确认没问题再切「执行」。第一次真实执行会弹出一次授权，允许后它才会看屏、动鼠标和键盘。随时连按两次 `Esc` 急停。
+
+任务完成后不用重头再说：点结果里的「继续任务」直接接着说“再补充一段……”或“把语气改正式一点”，会沿用同一个任务目标、最近 12 轮摘要和当前最近 24 步；点「新任务」才会清空上下文和白板。
 
 可选语音：打开左下角「语音输入」和「连续对话」，点一次麦克风后直接说，停顿约 0.8 秒会自动识别并执行；这一轮做完会继续听下一句，再说“再……”“换成……”就能接着做。详见下文「可选语音」「连续对话」。
 
@@ -29,7 +31,7 @@
 ## 现在能做什么（功能与实现细节）
 
 - **持续采样**：后台线程按 `--fps`（默认 2 帧/秒）截取主屏，只保留最新一帧，模型思考时画面也在持续更新。
-- **规划**：把任务、最新截图（JPEG）、鼠标位置和最近动作历史发给任意 **OpenAI 兼容的视觉模型**（Chat Completions + `image_url`）。默认 `stream:true`：SSE 流式读取、动作 JSON 一完整就先返回、不等 `[DONE]`；端点不支持流式时本次自动回退非流式，后续记住该端点。HTTP 连接跨步骤复用（减少重复 TLS/连接建立）。可用 `SUPERDIVE_STREAM=0` 关闭流式做 A/B。默认历史 4 条；Chat 单次输出预算默认 `max_tokens=16384`（约可容纳 1 万字中文，可在 `.env` 用 `SUPERDIVE_MAX_TOKENS` 覆盖），prompt 仍要求短 thought / 摘要与短 wait。
+- **规划**：把任务、最新截图（JPEG）、鼠标位置和最近动作历史发给任意 **OpenAI 兼容的视觉模型**（Chat Completions + `image_url`）。默认 `stream:true`：SSE 流式读取、动作 JSON 一完整就先返回、不等 `[DONE]`；端点不支持流式时本次自动回退非流式，后续记住该端点。HTTP 连接跨步骤复用（减少重复 TLS/连接建立）。可用 `SUPERDIVE_STREAM=0` 关闭流式做 A/B。默认单轮动作历史窗口 24 步（v0.7.0；连续任务的跨轮上下文另见下）；Chat 单次输出预算默认 `max_tokens=16384`（约可容纳 1 万字中文，可在 `.env` 用 `SUPERDIVE_MAX_TOKENS` 覆盖），prompt 仍要求短 thought / 摘要与短 wait。
 - **千问实时模式（v0.3.2，实验性）**：模型设置里选「千问实时」，填百炼 API Key、地域和模型名；业务空间 ID 可选，填写后走业务空间专属 WebSocket，不填写会按 SDK 的提示回退共享网关。DashScope SDK 建立一条 WebSocket，文本任务作为 `input_text` 消息，屏幕帧每步压成 ≤1280 宽、≤256KB base64 的 JPEG 发送；模型调用 `computer_action` 返回一步动作，执行结果以 `function_call_output` 回传后在同一会话继续。输出只请求 `text`，手动模式关闭 VAD。真机验证的协议细节：① 每步发图前都要一条 100ms 静音 PCM（不是只在会话开头）；② 模型给的是 **0–1000 归一化坐标**，planner 再换回原帧像素；③ 单 WebSocket 会话第 9 轮会报 `Turn queue overflow: capacity=8`，所以每 8 轮主动换新会话，并携带最近 6 步执行摘要继续；④ 模型偶尔回裸 JSON 而非工具调用，能解析出合法 action 就接受并把结果下轮以文本回传，否则报错；⑤ 模型偶尔把点击写成 `"x": 305, 194}`（漏 `"y"` 键），v0.3.1 对这类 `x/from_x/to_x` 的紧凑坐标对做定向修复并补回 y 键；⑥ v0.3.2 在本地修复后仍无效（坏 JSON/缺 call_id/散文回复）时，在同一会话里自动让模型重发一次（用 `function_call_output` 回错误或发纠正消息），只重试一次；多动作或服务端错误不重试；⑦ v0.3.5 坐标超出 0–1000 时不直接终止，而是把原参数和“必须用 0–1000 归一化坐标、不能用图片像素”的提示一起回给模型，让它在同一会话重发一次；仍越界才报错，错误信息会带原始参数。没有麦克风。
 - **DeepSeek / 火山方舟兼容**：`deepseek-flash`、豆包视觉模型都默认开启思考模式，会先输出 `reasoning_content`（同样算 `max_tokens`）；在早期 260 token 预算下很容易把输出吃光，导致“流式响应没有返回任何文本”或 JSON 只返回半截。v0.2.3/v0.2.6 对 `api.deepseek.com` 和 `ark.*.volces.com` 自动附加 `thinking: {"type":"disabled"}`；其他 OpenAI 兼容端点不会收到这个额外字段。v0.5.3 起单次输出预算默认 16384 token，通常足够容纳 1 万字中文和 JSON 包装；想恢复思考模式可在 `.env` 设 `SUPERDIVE_THINKING=default`（此时至少 2048 token）；第三方 DeepSeek 代理可设 `SUPERDIVE_THINKING=disabled`。
 - **火山方舟 / 豆包怎么填**：Base URL 必须是 **`https://ark.cn-beijing.volces.com/api/v3`**（不是 `https://console.volcengine.com/v1`，那是网页控制台，会 302 重定向到登录页/HTML）。模型名填方舟控制台「在线推理 / 模型列表」里**已开通**的视觉对话模型 ID，例如 `doubao-seed-2-2-turbo-261215` 或 `doubao-seed-evolving`（以账号实际开通为准；仅出现在 `/models` 目录不代表已开通，未开通会报 `ModelNotOpen`）。**`Doubao-Seed-Realtime-1.0` 是实时音视频 WebSocket 模型，不是 Chat Completions 型号；Chat 模式不能填它，v0.3.0 的实时模式接的是千问 Realtime，不是豆包 Realtime**；v0.2.6 的设置表单和 planner 会直接给出这个提示。
@@ -37,7 +39,7 @@
 - **画面变化检测 + 循环保护（v0.3.3）**：每次有新截图后先与上一帧比较（JPEG 摘要不同时用 64×40 灰度缩略图：平均差 ≥0.6 或 ≥0.2% 像素差 ≥16 视为变化，忽略时钟等小噪声），把 `[observation after previous action: screen changed/unchanged]` 追加进上一步结果供模型参考。若相同状态改变动作（click/double_click/type/key/launch/scroll/drag）连续 2 次执行后画面都不变，立即以 `loop` 状态停止（CLI 退出 1，GUI 显示错误），避免反复点无效位置。若最后一步是状态改变动作且画面没变，模型第一次 `done` 会被拒一次，要求它先 wait/检查；再次 `done` 才接受。`wait`/`move` 不触发循环保护。
 - **实时请求可打断（v0.3.4）**：`run_task` 把 `stop_event` 绑给实时 planner；后台监听线程在停止时调用 `response.cancel`。若服务端还没发 `response.created`，先记下“取消请求”，等 `response.created` 到达后立刻发 cancel（避免服务报“Cannot cancel response before response.created”），随后 `response.canceled` / `response.done(status=cancelled)` 结束等待；循环识别到停止事件后返回“已急停”，不再报成模型失败。**仅实时模式支持立即取消；Chat 模式仍等当前 HTTP 调用返回**。真实测试：`response.created` 后按停止，0.11s 退出；较早按停止则等 `response.created` 到达再取消，约 1.8s。
 - **可选语音（v0.4.0；v0.5.2 增加连续对话，默认关闭）**：主窗口「语音输入」打开后，主窗口和悬浮条出现麦克风按钮。普通模式点一下录一句（最长 20 秒，再点一次结束），音频用 `qwen3-asr-flash`（复用百炼 API Key/业务空间/地域）转文字填入任务框，先确认再开始；「结果播报」用 Windows 自带中文语音（SAPI）在任务完成/出错时读出结果。三个开关即时写入 `.env` 的 `SUPERDIVE_VOICE_INPUT` / `SUPERDIVE_VOICE_CONTINUOUS` / `SUPERDIVE_VOICE_OUTPUT`；实时规划会话本身仍不接收麦克风音频。
-- **连续对话（v0.5.2）**：同时打开「语音输入」和「连续对话」后，点一次麦克风持续聆听；停顿约 0.8 秒自动断句、识别并作为下一句自动执行，每轮结束后约 1.4 秒自动继续听，后续指令会带上前 4 轮的用户话和结果摘要。任务运行时不收音（听完→执行→再听，半双工轮次），所以不会边说边做，也不会把执行中的模型回复或播报误当新指令；如果打开「结果播报」，会等播报结束并安静约 0.35 秒后再继续听。再点麦克风结束连续对话；点停止、连按两次 Esc 或结果页「新任务」也会结束本次对话。若开始时有已填写草稿，点麦克风会先执行草稿，完成后自动继续听。语音仍走本地断句 + 百炼整句 ASR，不把音频送进实时规划会话。
+- **连续对话（v0.5.2）**：同时打开「语音输入」和「连续对话」后，点一次麦克风持续聆听；停顿约 0.8 秒自动断句、识别并作为下一句自动执行，每轮结束后约 1.4 秒自动继续听，后续指令会自动沿用连续任务上下文（最初目标、最近 12 轮摘要、最近 24 步）。任务运行时不收音（听完→执行→再听，半双工轮次），所以不会边说边做，也不会把执行中的模型回复或播报误当新指令；如果打开「结果播报」，会等播报结束并安静约 0.35 秒后再继续听。再点麦克风结束连续对话；点停止、连按两次 Esc 或结果页「新任务」也会结束本次对话。若开始时有已填写草稿，点麦克风会先执行草稿，完成后自动继续听。语音仍走本地断句 + 百炼整句 ASR，不把音频送进实时规划会话。
 - **动作**：模型每次返回一个 JSON 动作，支持 `click`、`double_click`、`move`、`type`、`key`、`launch`、`scroll`、`drag`、`wait`、`draw`、`done`。`draw` 是 v0.6.0 的透明画板动作，专门用来讲解和标注屏幕内容。`launch` 按开始菜单 `.lnk` 名称直接启动已安装软件（比如 `{"action":"launch","app":"WPS Office"}`），不再让模型去猜任务栏小图标。
 - **launch 会切前台**：启动前记录所有可见顶层窗口；`os.startfile` 后等待新出现的主窗口（若应用已在运行，则按应用名字匹配已有窗口标题），最多约 5 秒，然后用 `AttachThreadInput` + `SetForegroundWindow` + TOPMOST→NOTOPMOST 等方式激活并置前，返回 `focused window '…'`。v0.2.5 前只是启动，豆包窗口会停在 Edge 后面，模型看到并点击的其实是浏览器，于是“鼠标乱动”。
 - **坐标换算**：模型在缩略截图坐标里写坐标，执行时按比例换算到真实主屏（已处理 DPI 缩放）。
@@ -49,6 +51,7 @@
 - **通用真实鼠标兜底（v0.5.6）**：没认出来的普通窗口，同一个位置连续两次虚拟点击都没有明显画面变化时，不再直接停下：用真实鼠标在同一位置重试一次，并多等约 0.8 秒再判断；如果仍没有变化就停止并提示可能点偏或控件无效，不会无限重试。重试成功后，本次任务里该窗口后续点击/滚动直接用真实鼠标；Windows 设置/UWP/WinUI 仍从第一次就用真实鼠标。重试会在运行记录里标成“重试”，步骤日志里带 `retry: true`。
 - **透明讲解画板（v0.6.0）**：普通 DeepSeek/OpenAI 兼容 Chat 在读到“讲一下这个公式”“标一下这里”“这里什么意思”这类指令时，可以输出 `draw` 动作：在现有透明观察层上叠加 SVG 粉笔板书（圈、下划线、箭头、曲线、坐标草图、文字标签）和一个深色说明卡片（`note`、`title`、可选位置 `box`）。可以分多步 `draw` 逐层补充，`draw` 只带 `clear:true` 可擦除。画板只画在 Superdive 的叠加层上，不点击、不输入、不移动真实鼠标、不改文献本体；讲解结束后画板会留着让你看，继续追问会带上上一轮讲解记录（最近 4 轮）；点“新任务”或说“擦掉”清空。模型看到的截图不包含画板（`WDA_EXCLUDEFROMCAPTURE`），不会把标注误当成界面按钮。v0.6.0 先支持普通 Chat，v0.6.1 已接入千问实时；离线演示暂未接入 `draw`；白板没有手写动画、交互式擦除和完整 LaTeX 排版。
 - **千问实时接入画板（v0.6.1）**：千问实时工具新增 `draw`，用 `marks` 数组（circle / ellipse / line / arrow / underline / box / text / pen）和 0–1000 归一化坐标；说明框 `box` 也按归一化换算。程序把标注转换成与 Chat 相同的 SVG 白板（保留贴纸文字底板/描边），支持 `clear`、`note`、`title`。真实千问实时模型对测试公式返回一次 `draw` + `done`：圈出 m、用箭头和彩色短标签说明 E / m / c²，右上说明框 60 字；渲染检查正常。离线演示仍未接入。
+- **连续任务（v0.7.0）**：任务完成后点结果里的「继续任务」，直接接着说“再补充一段……”“把语气改正式一点”；不开启新任务。沿用同一个任务线程：最初目标常驻，最近 **12 轮**用户要求和结果摘要，更早的轮次压进「任务总档案」，Chat 还带当前最近 **24 步**的紧凑动作历史；截图始终只发当前一张。文本上下文总预算约 **16,000 token**（按中英文估算，超了先裁旧步骤/旧轮次，原目标和最新指令不丢）。每次继续的 `run.json` 会写 `thread_id`、`turn`、`continued`。点「新任务」或悬浮条菜单里的“新任务（清空连续上下文）”才清空线程和白板。千问实时沿用同一线程的文本摘要（跨会话不注入原始 24 步）；连续语音和透明讲解也改用同一线程。线程上下文只存在本次进程内，重启不保留。
 - **日志与计时**：每一步的动作、结果、截图尺寸、`model_seconds` / `step_seconds` / 流式 timing 写进 `runs/<时间>-毫秒/steps.jsonl`；失败步骤还包含 `error_details`（`kind`、`hint`、`target`、`winerror`）；运行目录的 `run.json` 记录任务、模型、预览模式、开始时间和版本。主窗口运行记录每步末尾显示 `[5.2s]`。截图默认不存盘，`--keep-frames` 才保存 JPEG。
 - **离线可测**：自带 `mock` 规划器和本地 mock HTTP 服务，不填 API Key 也能验证整条链路。
 - **主窗口**。点击任务示例填入草稿，可继续编辑。按 `Ctrl+Enter` 提交。切到「运行记录」可查看当前步骤并打开日志文件夹。
@@ -230,7 +233,7 @@ SUPERDIVE_REALTIME_API_KEY=sk-你的百炼Key
 - 离线 mock live：`wait → done` 两步循环，日志与退出码正常。
 - HTTP 路径：本地 mock 模型收到两次带 `image_url` 的请求，模型回复被解析并执行到 `done`。
 - 真实输入自测：SendInput 点击自测窗口按钮成功；Unicode 输入 `hello Superdive 你好` 成功；`Ctrl+A` 全选后替换为 `hotkey works 快捷键正常` 成功。
-- v0.5.0 的 67 项单元测试通过，含 6 项新增界面回归测试；v0.5.1 新增 4 项失败诊断/早停单测后共 72 项全部通过；v0.5.2 新增 5 项断句/连续对话单测后共 77 项全部通过；v0.5.3 新增 2 项输出预算/截断提示单测后共 79 项全部通过；v0.5.4 新增 4 项标题栏点击、重复空点早停与失败截图单测后共 83 项全部通过；v0.5.5 新增 4 项 Windows 设置真实鼠标/启动匹配单测后共 87 项全部通过，ruff 与 Qt GUI 冒烟也通过。 v0.5.6 新增 5 项通用虚拟点击失败后的真实鼠标重试/窗口记忆单测后共 92 项全部通过，ruff 与 Qt GUI 冒烟也通过。 v0.6.0 新增 11 项白板渲染/绘制校验/说明上下文单测后共 103 项全部通过，ruff 与 GUI 冒烟也通过。 v0.6.1 新增 4 项千问实时 marks/坐标转换单测后共 107 项全部通过，ruff 与 GUI 冒烟也通过。
+- v0.5.0 的 67 项单元测试通过，含 6 项新增界面回归测试；v0.5.1 新增 4 项失败诊断/早停单测后共 72 项全部通过；v0.5.2 新增 5 项断句/连续对话单测后共 77 项全部通过；v0.5.3 新增 2 项输出预算/截断提示单测后共 79 项全部通过；v0.5.4 新增 4 项标题栏点击、重复空点早停与失败截图单测后共 83 项全部通过；v0.5.5 新增 4 项 Windows 设置真实鼠标/启动匹配单测后共 87 项全部通过，ruff 与 Qt GUI 冒烟也通过。 v0.5.6 新增 5 项通用虚拟点击失败后的真实鼠标重试/窗口记忆单测后共 92 项全部通过，ruff 与 Qt GUI 冒烟也通过。 v0.6.0 新增 11 项白板渲染/绘制校验/说明上下文单测后共 103 项全部通过，ruff 与 GUI 冒烟也通过。 v0.6.1 新增 4 项千问实时 marks/坐标转换单测后共 107 项全部通过，ruff 与 GUI 冒烟也通过。 v0.7.0 新增 7 项长上下文/连续任务单测后共 114 项全部通过，ruff 与 GUI 冒烟也通过。
 - 静态检查（v0.4.1 起）：`.venv\Scripts\python.exe -m ruff check superdive tests tools` 全部通过；`pyproject.toml` 定义 E4/E7/E9/F 基础规则，`.[dev]` 可选安装 ruff。
 - 真实模型单步预览：当前配置的 `gpt-6.1-terra` 对「打开WPS」返回 `{"action":"launch","app":"WPS Office"}`；本机开始菜单解析出 `WPS Office.lnk`。
 - M2 真实延迟探针（2026-12-24，`tools/latency_probe.py`，任务「打开浏览器并搜索 deep seek」，DRY-RUN，每次仅 1 次采样）：1920 宽流式 5.36s vs 非流式 5.72s；1280 宽流式 6.53s vs 非流式 5.17s；流式 `ttfb_seconds` 约 5.16s，首 token 几乎等于整段完成。另测 `gpt-5.6-terra` 流式 5.03s、`gpt-6.1-sol` 5.51s。结论：**该端点主要是约 5 秒的首 token 等待，降分辨率或换同端点模型都没显著变快**；保留 1920 宽以维持图标识别准确度，流式仅作兼容与小幅收益。
@@ -245,6 +248,7 @@ SUPERDIVE_REALTIME_API_KEY=sk-你的百炼Key
 - v0.3.3 真实复测（`runs/20261224-172152`，CLI live，任务「打开豆包发你好」）：7 步、20.0s；launch 豆包 → 点输入框 → 输入“你好” → press enter → wait 0.5s → wait 0.8s → 确认回复后 done；最终截图 `runs/20261224-172152/step-07.jpg` 看到新一条用户“你好”和豆包回复。循环保护/结果验证没有误伤正常任务；此轮模型主动等待并确认，未实际触发 done 守卫的拒绝分支（拒绝与重试路径由单测覆盖）。
 - 专属网关验证（2026-12-24）：填入 `SUPERDIVE_REALTIME_WORKSPACE=ws-你的业务空间ID` 后实际 WebSocket 地址是 `wss://ws-你的业务空间ID.cn-beijing.maas.aliyuncs.com/api-ws/v1/realtime?model=qwen3.8-omni-flash-realtime`；关闭自动轮换（`max_turns_per_session=20`）后，第 1–8 轮 `wait` 正常，第 9 轮同样报 `Turn queue overflow: capacity=8`。**专属网关不能消除 8 轮上限，自动轮换保留**；Workspace ID 配置有效，会使用专属网关，但长任务仍以最近 6 步摘要续接。
 - v0.3.4 真实取消：用真实千问实时会话在模型响应生成中按停止，`stop_event` 触发 `response.cancel` 后 **0.11s** 退出，planner 报“已取消当前模型响应”，`run_task` 在停止事件下记为 `stopped`；较早按停止（尚未收到 `response.created`）时不再触发服务端 `Cannot cancel response before response.created`，会在 `response.created` 到达后取消并约 1.8s 退出。
+- v0.7.0 连续任务与长上下文：新增 `superdive/thread.py`（`TaskThread`：原目标、最近 12 轮、最近 24 步紧凑动作历史、任务档案、约 16k token 文本预算）；`run_task` 新增 `initial_history`，Chat `history_limit` 从 4 提到 24；TopBar 新增「继续任务」按钮和“新任务（清空连续上下文）”菜单项；GUI 用统一线程替换白板专用的最近 4 轮 `_explanation_turns`，`_finish` 追加本轮摘要与最近 24 步，`run.json` 写 `thread_id/turn/continued`；Chat 续接注入线程上下文与最近步骤，千问实时只注入线程摘要；连续语音与透明讲解都走同一线程。新增 7 项单测，共 114 项通过，ruff 与 GUI 冒烟通过。
 - v0.6.1 千问实时画板：`QwenRealtimePlanner` 的 action enum 加入 `draw`，新增 `marks/note/title/box/clear` 工具字段；实时指令覆盖坐标为归一化 0–1000，使用 `marks` 而非 `svg`；`_normalized_coords_to_frame` 将 marks 转成通用 SVG（circle/ellipse/line/arrow/underline/box/text/pen），同时换算 `box`，非法坐标触发重试。真实 `qwen3.8-omni-flash-realtime` 对 1280×800 合成公式页返回 draw（note 60 字、SVG 1939 字符）+ done；渲染后圆圈、箭头、彩色标签与右上说明框清晰，无正文覆盖。新增 4 项单测，共 107 项通过，ruff 与 GUI 冒烟通过。
 - v0.6.0 透明讲解画板：新增 `draw` 动作和 `board.py` SVG 白名单/清理；`ObservationOverlay` 用 QtSvg 渲染矢量粉笔层，叠加可换行的深色说明卡片，任务结束保留白板、`clear:true` 擦除；GUI 把最近 4 轮讲解接到后续指令；提示词支持圈公式、拉箭头、写短推导、画草图，并在历史里省略大段 SVG；普通 Chat 路径支持，离线演示与千问实时暂未支持。真实 DeepSeek 视觉模型对自带的合成公式页面返回了一次 `draw` + `done`，实际渲染检查了圆圈、空白处标签、说明卡片与中文。新增 11 项单测（共 103 项）、ruff、GUI 冒烟通过，并用示例板书实际渲染预览检查文字/卡片/圆圈。
 - v0.5.6 通用真实鼠标兜底：同一位置连续两次虚拟点击都没明显变化时，真实鼠标只重试一次并额外等约 0.8 秒；成功则本次任务记住这个窗口，后续点击/滚动直接用真实鼠标；仍无变化则停止并提示虚拟和真实鼠标都已试过。运行记录用“重试”行、日志用 `retry: true` 标记。新增 5 项单测，共 92 项通过，ruff 与 GUI 冒烟通过。
@@ -270,6 +274,7 @@ SUPERDIVE_REALTIME_API_KEY=sk-你的百炼Key
 - 实时模式的长任务稳定性：单会话 8 轮硬上限用“轮换 + 最近 6 步摘要”规避，已验证 11 轮 wait 任务；尚未验证轮换后的复杂任务、多个应用、长文本输入，以及 `Turn queue overflow` 在摘要轮换前偶发时的自动重试。
 - 画面变化检测只看整屏缩略图差异，不做 OCR/语义验收；若任务本来就不改变屏幕（如复制到剪贴板）而模型重复同一动作，可能被循环保护提前停止；此时重新发起任务即可。提前 `done` 的守卫是“最后一步画面没变时拒绝第一次 done”，并不能证明消息真的送达，只迫使模型再看一帧。
 - 透明讲解画板的离线演示示例、手写笔画动画、交互式擦除和完整 LaTeX 排版还没做；白板标注依赖模型自己判断坐标，可能画偏或遮住内容。
+- 连续任务的线程只在本次运行的内存中，重启应用后不保留；超过约 16k 文本预算后按固定规则裁掉旧步骤/压缩旧轮次，没有额外的模型自动总结。
 - 不接受虚拟鼠标消息的应用兼容性。
 - 多显示器、负坐标、不同 DPI 组合、管理员窗口。
 - 连续视频流和其余 Skydive 对齐项见 [docs/ROADMAP.md](docs/ROADMAP.md)。

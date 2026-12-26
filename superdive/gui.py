@@ -25,6 +25,7 @@ from .overlay import ObservationOverlay
 from .planner import MockPlanner, OpenAICompatiblePlanner
 from .realtime import QwenRealtimePlanner
 from .safety import KillSwitch
+from .thread import TaskThread
 from .ui.bar import TopBar
 from .ui.dialogs import ConsentDialog, SettingsDialog, notice
 from .ui.icons import icon
@@ -93,7 +94,10 @@ class SuperdiveApp(QObject):
         self._voice_turn_user = ""
         self._voice_conversation: list[dict[str, str]] = []
         self._voice_generation = 0
-        self._explanation_turns: list[dict[str, str]] = []
+        self._task_thread: TaskThread | None = None
+        self._session_thread: TaskThread | None = None
+        self._session_continuation = False
+        self._session_seed_history: list[dict[str, Any]] = []
         self._current_board_used = False
         self._session_display_task = ""
 
@@ -143,6 +147,7 @@ class SuperdiveApp(QObject):
         bar.reset_consent.connect(self.reset_consent)
         bar.execute_preview.connect(self._from_preview)
         bar.new_task.connect(self._new_task)
+        bar.continue_task.connect(self._continue_task)
         bar.quit.connect(self.quit_app)
         self.step_ready.connect(self._on_step, Qt.ConnectionType.QueuedConnection)
         self.finished.connect(self._finish, Qt.ConnectionType.QueuedConnection)
@@ -220,10 +225,22 @@ class SuperdiveApp(QObject):
             if self._continuous_active:
                 self._end_continuous()
             self.overlay.clear_board()
-            self._explanation_turns.clear()
+            self._task_thread = None
+            self._session_thread = None
             self.window.editor.clear()
             self.window.activity.show_tab(0)
             self.topbar.edit()
+
+    def _continue_task(self):
+        """Open the input again without clearing the active task context."""
+        if self.session_active or self._task_thread is None or not self._task_thread.rounds:
+            return
+        if self._continuous_active:
+            self._end_continuous(show_idle=False)
+        self.window.editor.clear()
+        self.topbar.entry.clear()
+        self.window.activity.show_tab(0)
+        self.topbar.edit()
 
     def _from_preview(self):
         if self.session_active or not self._last_task:
@@ -321,9 +338,6 @@ class SuperdiveApp(QObject):
             return False
         if display_task is None:
             display_task = task
-        prompt_task = task
-        if self._explanation_turns and self.overlay.has_board():
-            prompt_task = self._with_explanation_context(task)
         self._starting = True
         try:
             self._speaker.stop()
@@ -336,7 +350,20 @@ class SuperdiveApp(QObject):
                 if close:
                     close()
                 return False
-            self._begin(prompt_task, planner, preview, display_task=display_task)
+            thread = self._task_thread
+            if thread is None:
+                thread = TaskThread(goal=display_task)
+            elif not thread.rounds:
+                thread.goal = display_task
+            continuing = thread.continuing
+            if continuing:
+                prompt_task, seed_history = thread.prepare(
+                    task, include_steps=self.planner_mode == "openai",
+                )
+            else:
+                prompt_task, seed_history = task, []
+            self._begin(prompt_task, planner, preview, display_task=display_task,
+                        thread=thread, continuing=continuing, seed_history=seed_history)
             return True
         except Exception as exc:
             self._cleanup_session()
@@ -345,9 +372,14 @@ class SuperdiveApp(QObject):
         finally:
             self._starting = False
 
-    def _begin(self, task: str, planner: Any, preview: bool, *, display_task: str | None = None):
+    def _begin(self, task: str, planner: Any, preview: bool, *, display_task: str | None = None,
+               thread: TaskThread | None = None, continuing: bool = False,
+               seed_history: list[dict[str, Any]] | None = None):
         self._last_task = task
         self._session_display_task = display_task or task
+        self._session_thread = thread or TaskThread(goal=display_task or task)
+        self._session_continuation = continuing
+        self._session_seed_history = list(seed_history or [])
         self._current_board_used = False
         self._preview = preview
         self._last_step = ""
@@ -366,6 +398,9 @@ class SuperdiveApp(QObject):
             (self.current_log.parent / "run.json").write_text(json.dumps({
                 "task": display_task or task, "model": self.model_name, "preview": preview,
                 "voice_conversation": self._continuous_active,
+                "thread_id": self._session_thread.thread_id,
+                "turn": len(self._session_thread.rounds) + 1,
+                "continued": continuing,
                 "started_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "app_version": __version__,
             }, ensure_ascii=False, indent=2), encoding="utf-8")
         except OSError:
@@ -390,14 +425,16 @@ class SuperdiveApp(QObject):
             return
         self.sampler.start()
         planner, self._planner = self._planner, None
-        args = (self._last_task, planner, self.sampler, self._preview, self.stop_event)
+        args = (self._last_task, planner, self.sampler, self._preview, self.stop_event,
+                list(self._session_seed_history))
         threading.Thread(target=self._worker, args=args, name="superdive-gui-worker", daemon=True).start()
 
-    def _worker(self, task, planner, sampler, preview, stop):
+    def _worker(self, task, planner, sampler, preview, stop, initial_history=None):
         try:
             result = run_task(task, planner, sampler, executor=None if preview else WindowsExecutor(),
                               dry_run=preview, max_steps=MAX_STEPS, max_seconds=MAX_SECONDS,
-                              stop_event=stop, on_step=self.step_ready.emit)
+                              stop_event=stop, on_step=self.step_ready.emit,
+                              initial_history=initial_history)
             if preview and stop.is_set():
                 result = LoopResult("stopped", result.steps, "已取消预览")
         except Exception as exc:
@@ -472,8 +509,6 @@ class SuperdiveApp(QObject):
         action = event.get("action") or {}
         self._last_action = action or event.get("action_raw") or {}
         if not event.get("error") and action.get("action") == "draw" and not self._preview:
-            if action.get("clear"):
-                self._explanation_turns.clear()
             try:
                 self.overlay.apply_draw(action, frame)
                 self._current_board_used = True
@@ -529,17 +564,6 @@ class SuperdiveApp(QObject):
         was_continuous = self._continuous_active
         self.last_result = result
         self._cleanup_session()
-        if self._current_board_used:
-            if self.overlay.has_board():
-                assistant_note = self.overlay.board_note.strip() or str(result.message or "")
-                self._explanation_turns.append({
-                    "user": (self._session_display_task or "")[:800],
-                    "assistant": assistant_note[:1000],
-                })
-                self._explanation_turns = self._explanation_turns[-4:]
-            else:
-                self._explanation_turns.clear()
-            self._current_board_used = False
         preview = result.status == "preview"
         error = result.status not in ("done", "preview", "stopped")
         title = {
@@ -553,6 +577,20 @@ class SuperdiveApp(QObject):
             message = f"已执行 {result.steps} 步" if not self._preview else "已取消预览"
         if self.planner_mode == "mock" and result.status == "done":
             message = "离线流程已跑通，没有操作鼠标或键盘。"
+        if not preview and result.status != "stopped":
+            thread = self._session_thread or self._task_thread
+            if thread is not None:
+                assistant_note = str(message or result.message or "")
+                if self._current_board_used and self.overlay.has_board():
+                    assistant_note = self.overlay.board_note.strip() or assistant_note
+                thread.add_round(
+                    self._session_display_task, assistant_note,
+                    status=result.status, step_count=result.steps,
+                )
+                thread.set_steps(result.history)
+                self._task_thread = thread
+        self._current_board_used = False
+        self._session_thread = None
         if was_continuous and result.status == "stopped":
             self._end_continuous(show_idle=False)
             was_continuous = False
@@ -574,7 +612,10 @@ class SuperdiveApp(QObject):
         self.window.activity.add(title, "只展示下一步建议。" if preview else message,
                                  RED if error else BLUE if preview else GREEN, info)
         self.window.activity.show_tab(1)
-        self.topbar.show_result(title, message, preview=preview, error=error)
+        self.topbar.show_result(
+            title, message, preview=preview, error=error,
+            can_continue=bool(not preview and self._task_thread and self._task_thread.rounds),
+        )
         if self._was_visible:
             self.show_main()
         if self.window.voice_output.isChecked():
@@ -663,36 +704,10 @@ class SuperdiveApp(QObject):
         draft = self.window.editor.toPlainText().strip()
         if draft:
             self._voice_turn_user = draft
-            if not self.start_task(self._conversation_task(draft), display_task=draft):
+            if not self.start_task(draft, display_task=draft):
                 self._end_continuous()
             return
         self._start_continuous_listen()
-
-    def _conversation_task(self, instruction):
-        history = self._voice_conversation[-4:]
-        if not history:
-            return instruction
-        lines = ["这是同一段连续语音对话的后续指令。请结合前面几轮的用户指令和执行结果继续，不要重复已经做过的步骤。"]
-        for index, turn in enumerate(history, 1):
-            lines.append("第%d轮用户：%s" % (index, turn["user"]))
-            lines.append("第%d轮结果：%s" % (index, turn["assistant"]))
-        lines.append("用户最新指令：" + instruction)
-        return "\n".join(lines)
-
-    def _with_explanation_context(self, instruction: str) -> str:
-        turns = self._explanation_turns[-3:]
-        if not turns:
-            return instruction
-        lines = [
-            "你正在接着前几轮的屏幕讲解回答。用户可能用“这个/它/这里/为什么”指代之前的公式或标注；"
-            "请结合下面的讲解记录和当前屏幕。白板上的旧标注只对用户可见，不在你的截图里。"
-            "如果最新指令是无关的新任务，就忽略这些背景。"
-        ]
-        for index, turn in enumerate(turns, 1):
-            lines.append("第%d轮用户：%s" % (index, turn["user"]))
-            lines.append("第%d轮屏幕说明框：%s" % (index, turn["assistant"]))
-        lines.append("用户最新指令：" + instruction)
-        return "\n".join(lines)
 
     def _start_continuous_listen(self):
         if not self._continuous_active or self._voice_listener is not None:
@@ -799,7 +814,7 @@ class SuperdiveApp(QObject):
         self._voice_turn_user = text
         self.window.editor.setPlainText(text)
         self.window.editor.moveCursor(QTextCursor.MoveOperation.End)
-        if not self.start_task(self._conversation_task(text), display_task=text):
+        if not self.start_task(text, display_task=text):
             self._end_continuous()
 
     def _resume_continuous(self):

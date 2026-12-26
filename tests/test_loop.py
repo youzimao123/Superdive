@@ -80,6 +80,16 @@ class ScriptedPlanner:
         return dict(step)
 
 
+class RecordingPlanner(ScriptedPlanner):
+    def __init__(self, steps):
+        super().__init__(steps)
+        self.histories = []
+
+    def plan(self, task, frame, history, *, dry_run=False):
+        self.histories.append([dict(item) for item in history])
+        return super().plan(task, frame, history, dry_run=dry_run)
+
+
 class FakeExecutor:
     def __init__(self):
         self.calls = []
@@ -155,6 +165,20 @@ class LoopTests(unittest.TestCase):
         self.assertEqual(events[0]["action"]["action"], "click")
         self.assertIn("DRY-RUN", events[0]["result"])
         self.assertEqual(planner.saw_dry_run, [True])
+
+    def test_initial_history_reaches_planner_without_counting_as_new_steps(self):
+        seed = [
+            {"action": {"action": "click", "x": 1, "y": 2}, "result": "clicked"},
+            {"action": {"action": "type", "text": "初稿"}, "result": "typed 2 characters"},
+        ]
+        planner = RecordingPlanner([{"action": "done", "summary": "补好了"}])
+        result = run_task("再补一段风险说明", planner, DigestSampler(["a"]),
+                          executor=FakeExecutor(), dry_run=False, max_steps=1,
+                          initial_history=seed)
+        self.assertEqual(result.status, "done")
+        self.assertEqual(result.steps, 1)
+        self.assertEqual(result.history[:2], seed)
+        self.assertEqual(planner.histories[0][:2], seed)
 
     def test_live_loop_executes_and_finishes(self):
         planner = ScriptedPlanner([

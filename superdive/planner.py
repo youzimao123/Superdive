@@ -167,7 +167,7 @@ class OpenAICompatiblePlanner:
         model: str,
         api_key: str,
         timeout: float = 60.0,
-        history_limit: int = 4,
+        history_limit: int = 24,
         max_tokens: int | None = None,
         temperature: float = 0.2,
         stream: bool | None = None,

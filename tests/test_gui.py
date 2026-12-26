@@ -214,9 +214,7 @@ class DesktopUiTests(unittest.TestCase):
                 time.sleep(0.01)
             self.assertEqual(start.call_count, 2)
             task_arg = start.call_args.args[0]
-            self.assertIn("打开记事本", task_arg)
-            self.assertIn("已打开记事本", task_arg)
-            self.assertIn("再输入你好", task_arg)
+            self.assertEqual(task_arg, "再输入你好")
             self.assertEqual(start.call_args.kwargs["display_task"], "再输入你好")
             self.assertEqual(self.window.editor.toPlainText(), "再输入你好")
 
@@ -237,21 +235,54 @@ class DesktopUiTests(unittest.TestCase):
         self.assertFalse(self.window.voice_continuous.isEnabled())
         self.assertIn("SUPERDIVE_VOICE_CONTINUOUS=0", self.client.env_path.read_text("utf-8"))
 
-    def test_explanation_context_is_prepended_only_for_the_model_prompt(self):
-        self.client._explanation_turns = [{
-            "user": "讲一下这个公式", "assistant": "它描述质量与能量的关系。",
-        }]
-        self.window.editor.setPlainText("为什么是平方？")
-        with patch.object(self.client.overlay, "has_board", return_value=True), \
-                patch.object(self.client, "_make_planner", return_value=object()), \
+    def test_continued_task_uses_thread_context_and_seed_history(self):
+        from superdive.thread import TaskThread
+
+        thread = TaskThread(goal="写项目方案")
+        thread.add_round("先写一版方案", "已完成初稿。")
+        thread.set_steps([{"action": {"action": "type", "text": "初稿"}, "result": "typed 2 characters"}])
+        self.client._task_thread = thread
+        self.client.planner_mode = "openai"
+        self.window.editor.setPlainText("再补一段风险说明")
+        with patch.object(self.client, "_make_planner", return_value=object()), \
                 patch.object(self.client, "_ensure_consent", return_value=True), \
                 patch.object(self.client, "_begin") as begin:
             self.assertTrue(self.client.start_task())
-        prompt = begin.call_args.args[0]
-        self.assertIn("它描述质量与能量的关系", prompt)
-        self.assertIn("为什么是平方？", prompt)
-        self.assertEqual(begin.call_args.kwargs["display_task"], "为什么是平方？")
-        self.assertEqual(self.window.editor.toPlainText(), "为什么是平方？")
+            prompt = begin.call_args.args[0]
+            self.assertIn("写项目方案", prompt)
+            self.assertIn("已完成初稿", prompt)
+            self.assertIn("再补一段风险说明", prompt)
+            self.assertEqual(begin.call_args.kwargs["display_task"], "再补一段风险说明")
+            self.assertEqual(begin.call_args.kwargs["seed_history"], thread.steps)
+            self.assertTrue(begin.call_args.kwargs["continuing"])
+            self.assertIn("初稿", str(begin.call_args.kwargs["seed_history"]))
+
+            self.client.planner_mode = "qwen_realtime"
+            self.assertTrue(self.client.start_task())
+            self.assertEqual(begin.call_args.kwargs["seed_history"], [])
+            self.assertIn("已完成初稿", begin.call_args.args[0])
+
+    def test_continue_button_keeps_thread_and_new_task_clears_it(self):
+        from superdive.thread import TaskThread
+
+        thread = TaskThread(goal="整理文档")
+        thread.add_round("整理文档", "已经整理好。")
+        self.client._task_thread = thread
+        self.bar.show_result("已完成", "已经整理好。", can_continue=True)
+        self.assertFalse(self.bar.resume_button.isHidden())
+        self.bar.continue_button.click()  # "新任务" clears the active thread
+        self.assertIsNone(self.client._task_thread)
+        self.bar.show_result("已完成", "已经整理好。", can_continue=True)
+        self.client._task_thread = thread
+        self.window.editor.setPlainText("旧任务")
+        with patch.object(self.bar, "edit") as edit:
+            self.client._continue_task()
+        self.assertTrue(edit.called)
+        self.assertEqual(self.window.editor.toPlainText(), "")
+        self.assertIs(self.client._task_thread, thread)
+        with patch.object(self.bar, "edit"):
+            self.client._new_task()
+        self.assertIsNone(self.client._task_thread)
 
     def test_draw_step_keeps_board_and_records_explanation_after_finish(self):
         from superdive.actions import normalize_action
@@ -264,6 +295,8 @@ class DesktopUiTests(unittest.TestCase):
         self.client.session_active = True
         self.client._preview = False
         self.client._session_display_task = "讲一下这个公式"
+        from superdive.thread import TaskThread
+        self.client._session_thread = TaskThread(goal="讲一下这个公式")
         self.client.current_log = None
         frame = Frame(index=1, captured_at=0.0, width=640, height=400,
                       screen_width=640, screen_height=400, cursor=(10, 20),
@@ -283,12 +316,13 @@ class DesktopUiTests(unittest.TestCase):
         self.client._finish(LoopResult("done", 1, "已讲解"))
         self.assertTrue(self.client.overlay.has_board())
         self.assertTrue(self.client.overlay.isVisible())
-        self.assertEqual(self.client._explanation_turns[-1]["assistant"], "它描述质量与能量的关系。")
+        self.assertEqual(self.client._task_thread.rounds[-1]["assistant"], "它描述质量与能量的关系。")
 
         self.window.editor.setPlainText("擦掉")
         self.client.session_active = True
         self.client._preview = False
         self.client._session_display_task = "擦掉"
+        self.client._session_thread = self.client._task_thread
         self.client._on_step({
             "step": 1, "frame": frame,
             "action": {"action": "draw", "clear": True},
@@ -297,4 +331,5 @@ class DesktopUiTests(unittest.TestCase):
         })
         self.assertFalse(self.client.overlay.has_board())
         self.client._finish(LoopResult("done", 1, "已擦掉"))
-        self.assertEqual(self.client._explanation_turns, [])
+        self.assertEqual(len(self.client._task_thread.rounds), 2)
+        self.assertEqual(self.client._task_thread.rounds[-1]["user"], "擦掉")

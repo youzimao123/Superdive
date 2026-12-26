@@ -42,6 +42,7 @@ class TopBar(QWidget):
     quit = Signal()
     execute_preview = Signal()
     new_task = Signal()
+    continue_task = Signal()
 
     def __init__(self):
         super().__init__(None, Qt.WindowType.Tool | Qt.WindowType.WindowStaysOnTopHint
@@ -131,6 +132,11 @@ class TopBar(QWidget):
         layout.addWidget(self.result_title)
         self.summary = Elided("", 15, "#D7E6FB")
         layout.addWidget(self.summary, 1)
+        self.resume_button = button(
+            "继续任务", self.continue_task.emit, "azure", "send", width=104, height=36,
+            size=16, radius=17, tip="沿用当前任务的上下文，接着提要求；不开启新任务",
+        )
+        layout.addWidget(self.resume_button)
         self.continue_button = button("", self._continue, "night", "plus", width=112, height=36,
                                       size=16, radius=17)
         layout.addWidget(self.continue_button)
@@ -147,6 +153,8 @@ class TopBar(QWidget):
         hide.setEnabled(self.pages.currentWidget() != self.progress)
         menu.addAction(icon("bar"), "悬浮条回到顶部", self.recenter)
         menu.addSeparator()
+        new_task = menu.addAction(icon("plus"), "新任务（清空连续上下文）", self.new_task.emit)
+        new_task.setEnabled(self.pages.currentWidget() != self.progress)
         menu.addAction(icon("shield"), "重置控制授权", self.reset_consent.emit)
         menu.addAction(icon("power"), "退出 Superdive", self.quit.emit)
         menu.exec(self.more.mapToGlobal(QPoint(self.more.width() - menu.sizeHint().width(), self.more.height()+10)))
@@ -199,7 +207,7 @@ class TopBar(QWidget):
         self.show()
         self.raise_()
 
-    def show_result(self, title, text, *, preview=False, error=False):
+    def show_result(self, title, text, *, preview=False, error=False, can_continue=False):
         self.timer.stop()
         self.pulse.timer.stop()
         self.preview_result = preview
@@ -208,6 +216,8 @@ class TopBar(QWidget):
         name, color = (("alert", "#FF9B9B") if error else ("eye", "#87C7FF") if preview else ("check", "#70EABB"))
         self.result_icon.setPixmap(pixmap(name, color, 21))
         self.edit_button.setVisible(preview)
+        self.resume_button.setVisible(bool(can_continue and not preview))
+        self.resume_button.setAccessibleName("继续任务，保留上下文")
         self.continue_button.setText("执行任务" if preview else "新任务")
         self.continue_button.setAccessibleName(self.continue_button.text())
         tint(self.continue_button, "azure" if preview else "night", "bolt" if preview else "plus",

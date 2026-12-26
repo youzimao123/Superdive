@@ -155,11 +155,14 @@ def run_task(
     settle_seconds: float = 0.45,
     stop_event: threading.Event | None = None,
     on_step: Callable[[dict[str, Any]], None] | None = None,
+    initial_history: list[dict[str, Any]] | None = None,
 ) -> LoopResult:
     """Run one task.
 
     dry_run=True is a one-step preview: the planner is asked for the next action,
     but the action is never executed. dry_run=False requires an executor.
+    ``initial_history`` seeds the text history of a continued task; it does not
+    count against this round's max_steps or activate the previous round's guards.
     """
 
     started = time.monotonic()
@@ -170,7 +173,7 @@ def run_task(
             bind_stop(stop_event)
         except Exception:
             pass
-    history: list[dict[str, Any]] = []
+    history: list[dict[str, Any]] = list(initial_history or [])
     next_frame_not_before: float | None = None
     previous_action: dict[str, Any] | None = None
     last_executed_action: dict[str, Any] | None = None

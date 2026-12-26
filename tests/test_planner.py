@@ -301,6 +301,7 @@ class TeachingPromptTests(unittest.TestCase):
         planner = OpenAICompatiblePlanner(
             base_url="https://api.example.com/v1", model="m", api_key="k", timeout=1.0,
         )
+        self.assertEqual(planner.history_limit, 24)
         svg = "<svg>" + ("x" * 5000) + "</svg>"
         prompt = planner._prompt_text("讲一下这个公式", make_frame(), [{
             "action": {"action": "draw", "note": "两边同乘 c²，等式仍然成立。", "svg": svg},
