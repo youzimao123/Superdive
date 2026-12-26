@@ -278,6 +278,46 @@ class LoopTests(unittest.TestCase):
         self.assertEqual(result.steps, 3)
         self.assertEqual(executor.calls, ["click", "click", "click"])
 
+    def test_alternating_click_cycle_stops_after_three_round_trips(self):
+        first = {"action": "click", "x": 5, "y": 6}
+        second = {"action": "click", "x": 50, "y": 60}
+        planner = ScriptedPlanner([first, second] * 3 + [{"action": "done", "summary": "never"}])
+        executor = FakeExecutor()
+        result = run_task("task", planner, DigestSampler([f"d{i}" for i in range(20)]),
+                          executor=executor, dry_run=False, max_steps=12, settle_seconds=0.0)
+        self.assertEqual(result.status, "loop")
+        self.assertEqual(result.steps, 6)
+        self.assertEqual(executor.calls, ["click"] * 6)
+        self.assertIn("来回重复", result.message)
+        self.assertIn("点击 ⇄ 点击", result.message)
+
+    def test_scroll_ping_pong_is_detected_even_when_amounts_vary(self):
+        planner = ScriptedPlanner([
+            {"action": "scroll", "amount": 5}, {"action": "scroll", "amount": -3},
+            {"action": "scroll", "amount": 7}, {"action": "scroll", "amount": -4},
+            {"action": "scroll", "amount": 6}, {"action": "scroll", "amount": -2},
+            {"action": "done", "summary": "never"},
+        ])
+        executor = FakeExecutor()
+        result = run_task("task", planner, DigestSampler([f"d{i}" for i in range(20)]),
+                          executor=executor, dry_run=False, max_steps=12, settle_seconds=0.0)
+        self.assertEqual(result.status, "loop")
+        self.assertEqual(executor.calls, ["scroll"] * 6)
+        self.assertIn("向上滚动", result.message)
+        self.assertIn("向下滚动", result.message)
+
+    def test_productive_action_breaks_the_navigation_cycle(self):
+        first = {"action": "click", "x": 5, "y": 6}
+        second = {"action": "click", "x": 50, "y": 60}
+        typing = {"action": "type", "text": "new content"}
+        planner = ScriptedPlanner([first, second, first, second, typing, first, second,
+                                   {"action": "done", "summary": "finished"}])
+        executor = FakeExecutor()
+        result = run_task("task", planner, DigestSampler([f"d{i}" for i in range(30)]),
+                          executor=executor, dry_run=False, max_steps=12, settle_seconds=0.0)
+        self.assertEqual(result.status, "done")
+        self.assertEqual(executor.calls, ["click", "click", "click", "click", "type", "click", "click"])
+
     def test_repeated_click_stops_when_only_a_tiny_blink_changes(self):
         def frame(image, digest):
             buffer = io.BytesIO()

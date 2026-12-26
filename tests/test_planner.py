@@ -298,6 +298,8 @@ class TeachingPromptTests(unittest.TestCase):
         self.assertIn("TEACHING / ANNOTATION", SYSTEM_PROMPT)
         self.assertIn('"action":"draw"', SYSTEM_PROMPT)
         self.assertIn("SCREENSHOT_WIDTH", SYSTEM_PROMPT)
+        self.assertIn("Never ping-pong", SYSTEM_PROMPT)
+        self.assertIn("same language as the user's latest task", SYSTEM_PROMPT)
         planner = OpenAICompatiblePlanner(
             base_url="https://api.example.com/v1", model="m", api_key="k", timeout=1.0,
         )

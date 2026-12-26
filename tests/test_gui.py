@@ -463,6 +463,24 @@ class DesktopUiTests(unittest.TestCase):
             self.client._new_task()
         self.assertIsNone(self.client._task_thread)
 
+    def test_step_status_shows_thought_before_action(self):
+        self.client.session_active = True
+        self.client._preview = False
+        self.client.current_log = None
+        frame = Frame(index=1, captured_at=0.0, width=640, height=400,
+                      screen_width=640, screen_height=400, cursor=(10, 20),
+                      digest="x", jpeg=b"\xff\xd8fake")
+        action = {"action": "key", "keys": ["esc"], "thought": "先关掉这个弹窗"}
+        self.client._on_step({
+            "step": 2, "frame": frame, "action": action, "action_raw": action,
+            "result": "pressed esc", "error": None,
+        })
+        status = self.bar.status.text()
+        self.assertTrue(status.startswith("第 2 步"))
+        self.assertIn("想：先关掉这个弹窗", status)
+        self.assertIn("按下 ESC", status)
+        self.assertIn("先关掉这个弹窗", self.bar.status.toolTip())
+
     def test_draw_step_keeps_board_and_records_explanation_after_finish(self):
         from superdive.actions import normalize_action
         from superdive.loop import LoopResult

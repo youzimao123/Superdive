@@ -17,6 +17,7 @@ from .safety import blocked_reason, completion_status, confirmation_reason
 
 
 _LOOP_GUARD_ACTIONS = {"click", "double_click", "type", "key", "launch", "scroll", "drag"}
+_NAV_GUARD_ACTIONS = {"click", "double_click", "scroll", "drag"}
 _TARGET_ACTIONS = ("click", "double_click", "drag", "scroll", "type", "key")
 _MOUSE_TARGET_ACTIONS = {"click", "double_click", "drag", "scroll"}
 _TARGET_REOBSERVE_LIMIT = 2
@@ -30,6 +31,45 @@ def _action_signature(action: dict[str, Any]) -> str | None:
         return None
     payload = {k: v for k, v in action.items() if k not in ("thought", "summary")}
     return name + ":" + json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+
+
+def _cycle_signature(action: dict[str, Any]) -> str | None:
+    """Scroll direction is enough for cycle detection; amounts often vary."""
+
+    if action.get("action") == "scroll":
+        try:
+            amount = float(action.get("amount") or 0)
+        except (TypeError, ValueError):
+            amount = 0.0
+        return "scroll:" + ("up" if amount > 0 else "down" if amount < 0 else "flat")
+    return _action_signature(action)
+
+
+def _repeated_navigation_cycle(signatures: list[str]) -> list[str]:
+    """Return the repeating block of a 2-4 action navigation ping-pong."""
+
+    for size in (2, 3, 4):
+        needed = size * 3
+        if len(signatures) < needed:
+            continue
+        window = signatures[-needed:]
+        if (len(set(window[:size])) > 1
+                and all(window[index] == window[index % size] for index in range(needed))):
+            return window[:size]
+    return []
+
+
+def _cycle_label(signature: str) -> str:
+    kind = signature.split(":", 1)[0]
+    if kind == "click":
+        return "点击"
+    if kind == "double_click":
+        return "双击"
+    if kind == "scroll":
+        return "向上滚动" if signature.endswith(":up") else "向下滚动"
+    if kind == "drag":
+        return "拖动"
+    return kind
 
 
 def _failure_details(exc: Exception) -> dict[str, Any]:
@@ -291,6 +331,7 @@ def run_task(
     failure_state: dict[str, Any] = {"counts": {}, "total": 0}
     first_action_at: float | None = None
     target_retries = 0
+    recent_navigation: list[str] = []
 
     def elapsed() -> float:
         return time.monotonic() - started
@@ -650,6 +691,22 @@ def run_task(
             done_guard_used = False
             failure_state["counts"].clear()
             failure_state["total"] = 0
+        if action["action"] in _NAV_GUARD_ACTIONS:
+            signature = _cycle_signature(action)
+            if signature is not None:
+                recent_navigation.append(signature)
+                recent_navigation = recent_navigation[-12:]
+                cycle = _repeated_navigation_cycle(recent_navigation)
+                if cycle:
+                    labels = " ⇄ ".join(_cycle_label(item) for item in cycle)
+                    return LoopResult(
+                        "loop", step,
+                        "检测到同样的 %d 步操作来回重复了 3 次（%s），期间没有输入新内容或推进任务，"
+                        "已停止以免空转。请告诉我现在具体要它做哪一步。" % (len(cycle), labels),
+                        history, elapsed(),
+                    )
+        elif action["action"] not in ("wait", "move"):
+            recent_navigation.clear()
         if stop_event.is_set():
             return LoopResult("stopped", step, "已急停", history, elapsed())
         if elapsed() >= max_seconds:

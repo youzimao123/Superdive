@@ -26,6 +26,7 @@ from .planner import MockPlanner, OpenAICompatiblePlanner
 from .realtime import QwenRealtimePlanner
 from .safety import KillSwitch
 from .thread import TaskThread
+from .ui.activity import describe
 from .ui.bar import TopBar
 from .ui.dialogs import ConsentDialog, SettingsDialog, notice
 from .ui.icons import icon
@@ -607,10 +608,21 @@ class SuperdiveApp(QObject):
         frame = event["frame"]
         self._last_frame = frame
         self._last_step = self.window.activity.update_step(event, self._preview)
-        self.topbar.status.setText(f"第 {event['step']} 步  ·  {self._last_step}")
         action = event.get("action") or {}
-        self._last_action = action or event.get("action_raw") or {}
-        if not event.get("error") and action.get("action") == "draw" and not self._preview:
+        if not event.get("reobserve"):
+            self._last_action = action or event.get("action_raw") or {}
+        thought = str(action.get("thought") or "").strip()
+        if thought.startswith("本地 mock"):
+            thought = ""
+        if event.get("reobserve") or event.get("error") or not thought:
+            status = self._last_step
+        else:
+            # Put the intent first: the status label is narrow and users need
+            # to know why it is acting before it sees the coordinates.
+            status = "想：%s · %s" % (thought[:120], describe(action))
+        self.topbar.status.setText(f"第 {event['step']} 步  ·  {status}")
+        self.topbar.status.setToolTip(self._last_step)
+        if not event.get("error") and not event.get("reobserve") and action.get("action") == "draw" and not self._preview:
             try:
                 self.overlay.apply_draw(action, frame)
                 self._current_board_used = True

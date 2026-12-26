@@ -191,6 +191,10 @@ class Activity(QWidget):
             description = str(event["result"]).removeprefix("INTERRUPTED: ")
             self.add("中断", description, BLUE)
             return description
+        if event.get("reobserve"):
+            description = "画面或输入焦点刚变化，已跳过这一步，正在自动重新观察…"
+            self.add("重看", description, BLUE)
+            return description
         if error:
             description = str(error) if action is None else f"{description} · {error}"
             hint = str(details.get("hint") or "").strip()

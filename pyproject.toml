@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "superdive"
-version = "0.8.1"
+version = "0.8.2"
 description = "Superdive — a Windows-first quasi-realtime desktop computer-use agent (MVP)"
 requires-python = ">=3.11"
 dependencies = ["pillow>=10", "httpx>=0.27", "PySide6-Essentials>=6.8.3,<7", "dashscope>=2.1.7", "sounddevice>=0.5"]
