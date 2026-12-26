@@ -1147,14 +1147,18 @@ class WindowsExecutor:
         name = action.get("action")
         if name not in ("click", "double_click"):
             raise ActionError("real-mouse retry only supports click/double_click")
-        check_input(stop_event, frame.focus)
+        check_input(stop_event)
         x, y = scale_point(action["x"], action["y"], frame)
         return _click(x, y, count=2 if name == "double_click" else 1,
                       force_real=True, learned_roots=self._learned_roots(), stop_event=stop_event)
 
     def execute(self, action: dict[str, Any], frame: Frame, stop_event: Any = None) -> str:
         name = action["action"]
-        check_input(stop_event, None if name in ("wait", "draw") else frame.focus)
+        # Focus is essential for typing/keys; mouse clicks and launches choose
+        # their target by window/point and are already checked by the loop.
+        # Requiring the old foreground handle here made a first click after
+        # submitting from Superdive's own entry falsely fail as "focus switched".
+        check_input(stop_event, frame.focus if name in ("type", "key") else None)
         if name == "done":
             raise ActionError("done actions do not execute")
         if name in ("click", "double_click"):

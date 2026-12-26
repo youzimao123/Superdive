@@ -1,19 +1,48 @@
 """Offline takeover tests. No desktop, microphone, network or real input."""
 
 import io
+import hashlib
+import os
 import threading
 import time
 import unittest
 from dataclasses import replace
 from unittest.mock import Mock, patch
 
-from PIL import Image
+from PIL import Image, ImageDraw
 
 from superdive.actions import InputInterrupted, WindowsExecutor
 from superdive.capture import Frame, InputFocus, ScreenSampler
-from superdive.loop import _target_changed, run_task
+from superdive.loop import _target_changed, _target_issue, run_task
 from superdive.thread import TaskThread
 from tests.test_loop import FakeExecutor, FakeSampler, ScriptedPlanner, make_frame
+
+
+def jpeg_frame(image: Image.Image, index: int, focus: InputFocus) -> Frame:
+    buffer = io.BytesIO()
+    image.save(buffer, format="JPEG", quality=95)
+    jpeg = buffer.getvalue()
+    return Frame(
+        index, 0.0, image.width, image.height, image.width, image.height,
+        (0, 0), hashlib.blake2b(jpeg, digest_size=8).hexdigest(), jpeg, focus=focus,
+    )
+
+
+class QueueSampler:
+    """Screens returned to the model and the fresh checks made before acting."""
+
+    def __init__(self, screens, checks):
+        self.screens = screens
+        self.checks = checks
+        self.position = -1
+        self.last_error = None
+
+    def latest(self, after_seq=None, timeout=5.0, not_before=None):
+        self.position += 1
+        return self.screens[min(self.position, len(self.screens) - 1)]
+
+    def current_frame(self):
+        return self.checks[min(self.position, len(self.checks) - 1)]
 
 
 class InterruptionTests(unittest.TestCase):
@@ -173,3 +202,88 @@ class InterruptionTests(unittest.TestCase):
                                   dry_run=False)
                 self.assertEqual(result.status, "needs_confirmation")
                 self.assertEqual(executor.calls, [])
+
+    def test_same_window_visual_change_reobserves_then_executes(self):
+        focus = InputFocus(10, 11, 12)
+        base = Image.new("RGB", (320, 180), "white")
+        changed = base.copy()
+        changed.paste("black", (65, 65, 155, 115))
+        after = changed.copy()
+        after.paste("black", (10, 10, 60, 30))
+        a = jpeg_frame(base, 1, focus)
+        b = jpeg_frame(changed, 2, focus)
+        c = jpeg_frame(after, 3, focus)
+        sampler = QueueSampler([a, b, c], [b, b, c])
+        executor = FakeExecutor()
+        planner = ScriptedPlanner([
+            {"action": "click", "x": 100, "y": 90},
+            {"action": "click", "x": 100, "y": 90},
+            {"action": "done", "summary": "done"},
+        ])
+        result = run_task("test", planner, sampler, executor=executor, dry_run=False, max_steps=6)
+        self.assertEqual(result.status, "done")
+        self.assertEqual(executor.calls, ["click"])
+        self.assertEqual(planner.calls, 3)
+        self.assertTrue(any("NOT EXECUTED" in item["result"] for item in result.history))
+
+    def test_self_focus_handoff_does_not_block_mouse_click(self):
+        own = InputFocus(1, 2, os.getpid())
+        target = InputFocus(3, 4, os.getpid() + 100000)
+        base = Image.new("RGB", (320, 180), "white")
+        after_image = base.copy()
+        after_image.paste("black", (10, 10, 60, 30))
+        a = jpeg_frame(base, 1, own)
+        b = jpeg_frame(base, 2, target)
+        c = jpeg_frame(after_image, 3, target)
+        sampler = QueueSampler([a, c, c], [b, b, c])
+        executor = FakeExecutor()
+        planner = ScriptedPlanner([
+            {"action": "click", "x": 100, "y": 90},
+            {"action": "done", "summary": "done"},
+        ])
+        result = run_task("test", planner, sampler, executor=executor, dry_run=False, max_steps=4)
+        self.assertEqual(result.status, "done")
+        self.assertEqual(executor.calls, ["click"])
+
+    def test_focused_control_change_is_ignored_for_click_but_rechecked_for_typing(self):
+        base = Image.new("RGB", (320, 180), "white")
+        before = jpeg_frame(base, 1, InputFocus(10, 11, 12))
+        after = jpeg_frame(base, 2, InputFocus(10, 22, 12))
+        self.assertIsNone(_target_issue(before, after, {"action": "click", "x": 100, "y": 90}))
+        self.assertEqual(
+            _target_issue(before, after, {"action": "type", "text": "x"}), "control",
+        )
+        own = InputFocus(1, 2, os.getpid())
+        target = InputFocus(3, 4, os.getpid() + 100000)
+        self.assertEqual(
+            _target_issue(jpeg_frame(base, 3, own), jpeg_frame(base, 4, target),
+                          {"action": "type", "text": "x"}),
+            "control",
+        )
+
+    def test_hover_tint_and_caret_are_not_strong_target_changes(self):
+        base = Image.new("RGB", (320, 180), "white")
+        tinted = base.copy()
+        draw = ImageDraw.Draw(tinted)
+        draw.rectangle((64, 66, 136, 114), fill=(235, 235, 235))
+        draw.rectangle((100, 80, 102, 95), fill=(120, 120, 120))
+        before = jpeg_frame(base, 1, InputFocus(10, 11, 12))
+        after = jpeg_frame(tinted, 2, InputFocus(10, 11, 12))
+        click = {"action": "click", "x": 100, "y": 90}
+        self.assertIsNone(_target_issue(before, after, click))
+        self.assertFalse(_target_changed(before, after, click))
+
+    def test_repeated_same_window_changes_pause_after_two_reobserves(self):
+        focus = InputFocus(10, 11, 12)
+        base = Image.new("RGB", (320, 180), "white")
+        changed = base.copy()
+        changed.paste("black", (65, 65, 155, 115))
+        a = jpeg_frame(base, 1, focus)
+        b = jpeg_frame(changed, 2, focus)
+        sampler = QueueSampler([a, b, a, b, a], [b, a, b, a, b])
+        executor = FakeExecutor()
+        planner = ScriptedPlanner([{"action": "click", "x": 100, "y": 90}] * 6)
+        result = run_task("test", planner, sampler, executor=executor, dry_run=False, max_steps=8)
+        self.assertEqual(result.status, "paused")
+        self.assertEqual(executor.calls, [])
+        self.assertEqual(planner.calls, 3)

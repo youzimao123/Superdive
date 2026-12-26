@@ -616,7 +616,7 @@ class SuperdiveApp(QObject):
                 self._current_board_used = True
             except Exception as exc:
                 notice(self.topbar, "标注失败", str(exc), danger=True)
-        if not event.get("error") and not event.get("interrupted"):
+        if not event.get("error") and not event.get("interrupted") and not event.get("reobserve"):
             target = ("to_x", "to_y") if action.get("action") == "drag" else ("x", "y")
             if all(k in action for k in target):
                 try:

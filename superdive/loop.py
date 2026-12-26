@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import threading
 import time
 from concurrent.futures import Future
@@ -16,6 +17,9 @@ from .safety import blocked_reason, completion_status, confirmation_reason
 
 
 _LOOP_GUARD_ACTIONS = {"click", "double_click", "type", "key", "launch", "scroll", "drag"}
+_TARGET_ACTIONS = ("click", "double_click", "drag", "scroll", "type", "key")
+_MOUSE_TARGET_ACTIONS = {"click", "double_click", "drag", "scroll"}
+_TARGET_REOBSERVE_LIMIT = 2
 
 
 def _action_signature(action: dict[str, Any]) -> str | None:
@@ -165,15 +169,39 @@ def _plan_step(planner, task, frame, history, dry_run, stop):
     return reply.result()
 
 
-def _target_changed(before: Frame, now: Frame, action: dict[str, Any]) -> bool:
-    """Compare the local target, ignoring timers and animations elsewhere."""
-    if (before.focus != now.focus or before.width != now.width or before.height != now.height
+def _target_issue(before: Frame, now: Frame, action: dict[str, Any]) -> str | None:
+    """Return the kind of target change, or None when the action is still safe.
+
+    Dynamic apps redraw by themselves (loading pages, address-bar suggestions,
+    hover/focus tints, blinking carets).  Those changes should make the loop
+    re-observe and re-plan, not interrogate the user on every step.  Only a
+    different foreground window is a hard pause; same-window changes are
+    handed back to the loop by the caller.
+    """
+
+    if (before.width != now.width or before.height != now.height
             or before.screen_width != now.screen_width or before.screen_height != now.screen_height):
-        return True
+        return "window"
+    if before.focus != now.focus:
+        if before.focus is None or now.focus is None:
+            return "window"
+        if before.focus.window != now.focus.window or before.focus.pid != now.focus.pid:
+            # Submitting from Superdive's own entry hands the foreground back
+            # to the target window.  For mouse input that handoff is harmless;
+            # for typing/keys, re-observe before trusting a different focus.
+            if before.focus.pid == os.getpid() and now.focus.pid != os.getpid():
+                if action["action"] in _MOUSE_TARGET_ACTIONS:
+                    pass
+                else:
+                    return "control"
+            else:
+                return "window"
+        elif before.focus.control != now.focus.control and action["action"] in ("type", "key"):
+            return "control"
     if before.digest == now.digest:
-        return False
+        return None
     if action["action"] in ("type", "key"):
-        return _screens_meaningfully_changed(before, now)
+        return "visual" if _screens_meaningfully_changed(before, now) else None
     if action["action"] == "drag":
         points = [(action["from_x"], action["from_y"]), (action["to_x"], action["to_y"])]
     elif "x" in action:
@@ -189,22 +217,30 @@ def _target_changed(before: Frame, now: Frame, action: dict[str, Any]) -> bool:
             left = a.crop(bounds).convert("L")
             right = b.crop(bounds).convert("L")
             hist = ImageChops.difference(left, right).histogram()
-            if sum(hist[28:]) > sum(hist) * 0.06:
-                return True
-    return False
+            # Ignore tint/focus/caret noise.  A real content change in the
+            # target box still has plenty of strong (>=48) pixel differences.
+            total = sum(hist)
+            if total and sum(hist[48:]) / float(total) >= 0.20:
+                return "visual"
+    return None
 
 
-def _check_target(sampler, frame, action, stop):
+def _target_changed(before: Frame, now: Frame, action: dict[str, Any]) -> bool:
+    return _target_issue(before, now, action) is not None
+
+
+def _check_target(sampler, frame, action, stop) -> str | None:
     check_input(stop)
     current = getattr(sampler, "current_frame", None)
-    if callable(current) and action["action"] in ("click", "double_click", "drag", "scroll", "type", "key"):
+    if callable(current) and action["action"] in _TARGET_ACTIONS:
         try:
-            changed = _target_changed(frame, current(), action)
+            issue = _target_issue(frame, current(), action)
         except Exception as exc:
             raise InputInterrupted("无法重新核对目标，请检查窗口后继续") from exc
-        if changed:
-            raise InputInterrupted("窗口、焦点或目标区域已变化，已暂停本步")
+        if issue:
+            return issue
     check_input(stop)
+    return None
 
 
 def run_task(
@@ -254,6 +290,7 @@ def run_task(
     done_guard_used = False
     failure_state: dict[str, Any] = {"counts": {}, "total": 0}
     first_action_at: float | None = None
+    target_retries = 0
 
     def elapsed() -> float:
         return time.monotonic() - started
@@ -380,7 +417,11 @@ def run_task(
                                 real_retry_used_keys.add(signature)
                                 retry_started = time.monotonic()
                                 try:
-                                    _check_target(sampler, next_frame, previous_action, stop_event)
+                                    issue = _check_target(sampler, next_frame, previous_action, stop_event)
+                                    if issue:
+                                        raise InputInterrupted(
+                                            "窗口、焦点或目标区域已变化，已暂停本步"
+                                        )
                                     retry_result = retry_execute(previous_action, next_frame, stop_event)
                                 except InputInterrupted as exc:
                                     return LoopResult("stopped" if stop_event.is_set() else "paused",
@@ -552,10 +593,28 @@ def run_task(
         if elapsed() >= max_seconds:
             return LoopResult("timeout", step - 1, "超过最长运行时间 %.0fs" % max_seconds, history, elapsed())
         try:
-            _check_target(sampler, frame, action, stop_event)
+            issue = _check_target(sampler, frame, action, stop_event)
+            if issue:
+                target_retries += 1
+                if issue == "window" or target_retries > _TARGET_REOBSERVE_LIMIT:
+                    raise InputInterrupted("窗口、焦点或目标区域已变化，已暂停本步")
+                # Same-window updates (page loading, address-bar suggestions,
+                # focus refreshes) are normal.  Discard this stale action,
+                # take a fresh frame and let the model plan again.
+                changed_part = "输入焦点或画面" if action["action"] in ("type", "key") else "目标区域"
+                note = "NOT EXECUTED: %s在规划后发生变化，已自动重新观察；这一步没有执行，不要当作完成。" % changed_part
+                history.append({"action": action, "result": note})
+                _notify(
+                    on_step, step=step, frame=frame, action_raw=raw, action=action,
+                    result=note, error=None, reobserve=True,
+                    **timing_fields(model_seconds, step_started),
+                )
+                next_frame_not_before = time.time() + 0.15
+                continue
             if first_action_at is None and action["action"] != "wait":
                 first_action_at = round(elapsed() * 1000)
             result = executor.execute(action, frame, stop_event)
+            target_retries = 0
             if "x" in action:
                 virtual_cursor = scale_point(action["x"], action["y"], frame)
             elif action["action"] == "drag":
