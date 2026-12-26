@@ -1193,11 +1193,11 @@ class WindowsExecutor:
             if _is_windows_settings_query(action["app"]):
                 return _launch_windows_settings(stop_event)
             shortcut = find_start_menu_shortcut(action["app"], stop_event=stop_event)
-            check_input(stop_event, frame.focus)
+            check_input(stop_event)
             if shortcut is None:
                 raise ActionError("no Start-menu shortcut matches %r (try a shorter app name such as 'WPS Office')" % action["app"])
             before = {w["hwnd"] for w in _list_candidate_windows()}
-            check_input(stop_event, frame.focus)
+            check_input(stop_event)
             try:
                 os.startfile(str(shortcut))  # type: ignore[attr-defined]
             except OSError as exc:
@@ -1218,7 +1218,7 @@ class WindowsExecutor:
             else:
                 x, y = frame.cursor
             pointer = _WindowPointer(x, y)
-            check_input(stop_event, frame.focus)
+            check_input(stop_event)
             root = int(getattr(pointer, "root", 0) or 0)
             if getattr(pointer, "real_mouse", False) is True or root in self._learned_roots():
                 checks = {"stop_event": stop_event, "hwnd": pointer.hwnd} if stop_event is not None else {}

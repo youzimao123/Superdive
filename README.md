@@ -4,7 +4,7 @@
 
 适合做浏览器搜索、在 WPS / Word / 记事本里写内容、整理文件、查看下载文件夹这类「看着屏幕一步步点」的活。读到看不懂的公式或页面时，也可以直接说“讲一下这个公式”，它会用透明画板在屏幕上写字、画圈/箭头和简图，并弹出说明卡片，不改你的文档。项目还在早期，是公开测试版。
 
-[下载已发布的 Windows v0.8.3](https://github.com/youzimao123/Superdive/releases/tag/v0.8.3) · [查看源码](https://github.com/youzimao123/Superdive) · [MIT 许可证](LICENSE)
+[下载已发布的 Windows v0.8.4](https://github.com/youzimao123/Superdive/releases/tag/v0.8.4) · [查看源码](https://github.com/youzimao123/Superdive) · [MIT 许可证](LICENSE)
 
 ![Superdive 主窗口](docs/screenshot.png)
 
@@ -20,7 +20,9 @@
 
 **v0.8.3 修复 WPS 选区/焦点误判暂停**：在 WPS 里全选改写时，选中全文会让应用内部窗口或焦点句柄切换，旧检查把它误当成“切到别的应用”，导致 `Delete` 前反复暂停。现在同一应用内的窗口、面板、选区工具栏或焦点切换会先自动重新观察再继续；只有前台进程真的换成别的应用才暂停。
 
-以下功能适用于 v0.8.3 窗口版。
+**v0.8.4 修复打开应用/滚动仍被旧焦点拦截**：v0.8.3 只修了点击与输入路径，`launch` 与 `scroll` 两个分支还留着旧的“必须和截图时焦点一致”检查，所以切换模型后第一步“打开 Edge”仍会弹“窗口或输入焦点已切换”。现在打开应用只受停止与安全规则约束；滚动、点击按坐标执行；只有输入文字和按键才核对输入焦点。
+
+以下功能适用于 v0.8.4 窗口版。
 
 | 想做什么 | 操作 |
 |---|---|
@@ -36,7 +38,7 @@
 
 ## 下载后怎么用（三步）
 
-1. 打开 [Releases](https://github.com/youzimao123/Superdive/releases/tag/v0.8.3)，下载 `Superdive-v0.8.3-win64.zip`，解压到任意文件夹。`Superdive.exe` 和 `_internal` 要保持在同一层，不要只拷走 exe。
+1. 打开 [Releases](https://github.com/youzimao123/Superdive/releases/tag/v0.8.4)，下载 `Superdive-v0.8.4-win64.zip`，解压到任意文件夹。`Superdive.exe` 和 `_internal` 要保持在同一层，不要只拷走 exe。
 2. 双击 `Superdive.exe`。第一次可以选「离线演示」熟悉界面（不会操作电脑）；要真的操作，点「模型设置」填入你自己的视觉模型 API Key（支持 OpenAI 兼容接口、千问实时等）。
 3. 输入任务，先用「预览」看模型建议的下一步；确认没问题再切「执行」。在线预览也会把任务和截图发给所选模型。第一次执行前会请求控制授权。随时连按两次 `Esc` 急停。
 
@@ -255,7 +257,7 @@ SUPERDIVE_REALTIME_API_KEY=sk-你的百炼Key
 - 离线 mock live：`wait → done` 两步循环，日志与退出码正常。
 - HTTP 路径：本地 mock 模型收到两次带 `image_url` 的请求，模型回复被解析并执行到 `done`。
 - 真实输入自测：SendInput 点击自测窗口按钮成功；Unicode 输入 `hello Superdive 你好` 成功；`Ctrl+A` 全选后替换为 `hotkey works 快捷键正常` 成功。
-- v0.5.0 的 67 项单元测试通过，含 6 项新增界面回归测试；v0.5.1 新增 4 项失败诊断/早停单测后共 72 项全部通过；v0.5.2 新增 5 项断句/连续对话单测后共 77 项全部通过；v0.5.3 新增 2 项输出预算/截断提示单测后共 79 项全部通过；v0.5.4 新增 4 项标题栏点击、重复空点早停与失败截图单测后共 83 项全部通过；v0.5.5 新增 4 项 Windows 设置真实鼠标/启动匹配单测后共 87 项全部通过，ruff 与 Qt GUI 冒烟也通过。 v0.5.6 新增 5 项通用虚拟点击失败后的真实鼠标重试/窗口记忆单测后共 92 项全部通过，ruff 与 Qt GUI 冒烟也通过。 v0.6.0 新增 11 项白板渲染/绘制校验/说明上下文单测后共 103 项全部通过，ruff 与 GUI 冒烟也通过。 v0.6.1 新增 4 项千问实时 marks/坐标转换单测后共 107 项全部通过，ruff 与 GUI 冒烟也通过。 v0.7.0 新增 7 项长上下文/连续任务单测后共 114 项全部通过，ruff 与 GUI 冒烟也通过。 v0.8.0 新增 18 项中断/接管/确认单测后共 132 项全部通过，ruff 与 Windows GUI 冒烟通过。 v0.8.1 新增 5 项误报/自动重新观察回归测试后共 137 项全部通过，ruff 与 Windows GUI 冒烟通过。 v0.8.2 新增 4 项循环重复/意图显示单测后共 141 项全部通过，ruff 与 Windows GUI 冒烟通过。
+- v0.5.0 的 67 项单元测试通过，含 6 项新增界面回归测试；v0.5.1 新增 4 项失败诊断/早停单测后共 72 项全部通过；v0.5.2 新增 5 项断句/连续对话单测后共 77 项全部通过；v0.5.3 新增 2 项输出预算/截断提示单测后共 79 项全部通过；v0.5.4 新增 4 项标题栏点击、重复空点早停与失败截图单测后共 83 项全部通过；v0.5.5 新增 4 项 Windows 设置真实鼠标/启动匹配单测后共 87 项全部通过，ruff 与 Qt GUI 冒烟也通过。 v0.5.6 新增 5 项通用虚拟点击失败后的真实鼠标重试/窗口记忆单测后共 92 项全部通过，ruff 与 Qt GUI 冒烟也通过。 v0.6.0 新增 11 项白板渲染/绘制校验/说明上下文单测后共 103 项全部通过，ruff 与 GUI 冒烟也通过。 v0.6.1 新增 4 项千问实时 marks/坐标转换单测后共 107 项全部通过，ruff 与 GUI 冒烟也通过。 v0.7.0 新增 7 项长上下文/连续任务单测后共 114 项全部通过，ruff 与 GUI 冒烟也通过。 v0.8.0 新增 18 项中断/接管/确认单测后共 132 项全部通过，ruff 与 Windows GUI 冒烟通过。 v0.8.1 新增 5 项误报/自动重新观察回归测试后共 137 项全部通过，ruff 与 Windows GUI 冒烟通过。 v0.8.2 新增 4 项循环重复/意图显示单测后共 141 项全部通过，ruff 与 Windows GUI 冒烟通过。 v0.8.4 新增 1 项 launch/scroll 旧焦点回归测试后共 142 项全部通过，ruff 与 Windows GUI 冒烟通过。
 - 静态检查（v0.4.1 起）：`.venv\Scripts\python.exe -m ruff check superdive tests tools` 全部通过；`pyproject.toml` 定义 E4/E7/E9/F 基础规则，`.[dev]` 可选安装 ruff。
 - 真实模型单步预览：当前配置的 `gpt-6.1-terra` 对「打开WPS」返回 `{"action":"launch","app":"WPS Office"}`；本机开始菜单解析出 `WPS Office.lnk`。
 - M2 真实延迟探针（2026-12-24，`tools/latency_probe.py`，任务「打开浏览器并搜索 deep seek」，DRY-RUN，每次仅 1 次采样）：1920 宽流式 5.36s vs 非流式 5.72s；1280 宽流式 6.53s vs 非流式 5.17s；流式 `ttfb_seconds` 约 5.16s，首 token 几乎等于整段完成。另测 `gpt-5.6-terra` 流式 5.03s、`gpt-6.1-sol` 5.51s。结论：**该端点主要是约 5 秒的首 token 等待，降分辨率或换同端点模型都没显著变快**；保留 1920 宽以维持图标识别准确度，流式仅作兼容与小幅收益。
@@ -270,6 +272,7 @@ SUPERDIVE_REALTIME_API_KEY=sk-你的百炼Key
 - v0.3.3 真实复测（`runs/20261224-172152`，CLI live，任务「打开豆包发你好」）：7 步、20.0s；launch 豆包 → 点输入框 → 输入“你好” → press enter → wait 0.5s → wait 0.8s → 确认回复后 done；最终截图 `runs/20261224-172152/step-07.jpg` 看到新一条用户“你好”和豆包回复。循环保护/结果验证没有误伤正常任务；此轮模型主动等待并确认，未实际触发 done 守卫的拒绝分支（拒绝与重试路径由单测覆盖）。
 - 专属网关验证（2026-12-24）：填入 `SUPERDIVE_REALTIME_WORKSPACE=ws-你的业务空间ID` 后实际 WebSocket 地址是 `wss://ws-你的业务空间ID.cn-beijing.maas.aliyuncs.com/api-ws/v1/realtime?model=qwen3.8-omni-flash-realtime`；关闭自动轮换（`max_turns_per_session=20`）后，第 1–8 轮 `wait` 正常，第 9 轮同样报 `Turn queue overflow: capacity=8`。**专属网关不能消除 8 轮上限，自动轮换保留**；Workspace ID 配置有效，会使用专属网关，但长任务仍以最近 6 步摘要续接。
 - v0.3.4 真实取消：用真实千问实时会话在模型响应生成中按停止，`stop_event` 触发 `response.cancel` 后 **0.11s** 退出，planner 报“已取消当前模型响应”，`run_task` 在停止事件下记为 `stopped`；较早按停止（尚未收到 `response.created`）时不再触发服务端 `Cannot cancel response before response.created`，会在 `response.created` 到达后取消并约 1.8s 退出。
+- v0.8.4 修复 launch/scroll 的旧焦点检查：`WindowsExecutor.execute` 中 launch 与 scroll 分支仍调用 `check_input(frame.focus)`，导致截图后焦点变化（切换模型、输入框交还焦点）时第一步就打不开应用或无法滚动；现改为只检查停止信号，点击亦通过目标窗口的 `_WindowPointer` 核对，输入/按键保留焦点逐步检查。新增 launch/scroll 回归测试，共 142 项通过。
 - v0.8.3 修复同应用焦点误判：前台窗口 PID 相同但顶层窗口或焦点子控件变化时，不再当成“切换应用”直接暂停；输入/按键会重新观察后再继续，鼠标动作则结合目标区域变化判断。前台进程真的改变才暂停。覆盖 WPS 全选后 `Delete` 被反复拦下的场景。
 - v0.8.2 防重复与意图显示：循环守卫新增 2–4 步“来回重复 3 次”检测（点击/双击/滚动/拖动；滚动按方向归一化），触发后以 `loop` 停止并说明重复类型；输入、按键、打开窗口等有进展的动作会清空循环窗口。运行条先显示“想：… · 动作”，提示词要求 thought 跟随用户语言并禁止 ping-pong。新增 4 项单测，共 141 项通过。
 - v0.8.1 修复目标检查误报：相同前台窗口内的页面加载、焦点高亮和地址栏联想不再直接暂停，改为丢弃陈旧动作、自动重新观察并重新规划（最多连续 2 次，之后才暂停）；输入/按键仍核对输入焦点。鼠标动作不再被 Superdive 自身输入框的焦点交还或旧焦点子控件误拦；只有前台窗口真的切换才立即暂停。目标框改用强差异阈值，忽略悬停/光标闪烁。新增 5 项单测，共 137 项通过。

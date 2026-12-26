@@ -7,6 +7,7 @@ import threading
 import time
 import unittest
 from dataclasses import replace
+from pathlib import Path
 from unittest.mock import Mock, patch
 
 from PIL import Image, ImageDraw
@@ -108,13 +109,35 @@ class InterruptionTests(unittest.TestCase):
             up.assert_called_once_with(0x11)
 
     def test_cancel_launch_never_forces_new_window_to_foreground(self):
-        with patch("superdive.actions.find_start_menu_shortcut", return_value="stub.lnk"), \
+        with patch("superdive.actions.find_start_menu_shortcut", return_value=Path("stub.lnk")), \
                 patch("superdive.actions._list_candidate_windows", return_value=[]), \
                 patch("superdive.actions.os.startfile", side_effect=lambda _: self.stop.set(), create=True), \
                 patch("superdive.actions._activate_window") as activate:
             with self.assertRaises(InputInterrupted):
                 self.executor.execute({"action": "launch", "app": "WPS"}, make_frame(1), self.stop)
             activate.assert_not_called()
+
+    def test_launch_and_scroll_ignore_stale_focus_before_acting(self):
+        frame = replace(make_frame(1), focus=InputFocus(11, 22, 33))
+        with patch("superdive.actions.find_start_menu_shortcut", return_value=Path("stub.lnk")), \
+                patch("superdive.actions._list_candidate_windows", return_value=[]), \
+                patch("superdive.actions.os.startfile", create=True), \
+                patch("superdive.actions._wait_for_launched_window",
+                      return_value={"hwnd": 1, "title": "Target"}), \
+                patch("superdive.actions._activate_window", return_value=True), \
+                patch("superdive.actions.input_focus", return_value=InputFocus(99, 88, 77)):
+            result = self.executor.execute({"action": "launch", "app": "WPS"}, frame, None)
+        self.assertIn("focused window", result)
+        with patch("superdive.actions._WindowPointer") as pointer_cls, \
+                patch("superdive.actions.input_focus", return_value=InputFocus(99, 88, 77)):
+            pointer = pointer_cls.return_value
+            pointer.real_mouse = False
+            pointer.root = 0
+            result = self.executor.execute(
+                {"action": "scroll", "x": 10, "y": 20, "amount": -2}, frame, None,
+            )
+        pointer.send.assert_called_once()
+        self.assertIn("scrolled down 2", result)
 
     def test_blocking_model_cannot_hold_loop_or_apply_late_response(self):
         started, release, returned = threading.Event(), threading.Event(), threading.Event()
