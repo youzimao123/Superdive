@@ -1,0 +1,175 @@
+"""Offline takeover tests. No desktop, microphone, network or real input."""
+
+import io
+import threading
+import time
+import unittest
+from dataclasses import replace
+from unittest.mock import Mock, patch
+
+from PIL import Image
+
+from superdive.actions import InputInterrupted, WindowsExecutor
+from superdive.capture import Frame, InputFocus, ScreenSampler
+from superdive.loop import _target_changed, run_task
+from superdive.thread import TaskThread
+from tests.test_loop import FakeExecutor, FakeSampler, ScriptedPlanner, make_frame
+
+
+class InterruptionTests(unittest.TestCase):
+    def setUp(self):
+        self.stop = threading.Event()
+        self.executor = WindowsExecutor.__new__(WindowsExecutor)
+
+    def test_interrupt_long_text_reports_only_prefix_to_both_planners(self):
+        def send(batch):
+            if sent.call_count == 5:
+                self.stop.set()
+
+        planner = ScriptedPlanner([{"action": "type", "text": "前五个汉字" + "后" * 95}])
+        with patch("superdive.actions._send_inputs", side_effect=send) as sent:
+            result = run_task("模拟输入", planner, FakeSampler(), executor=self.executor,
+                              stop_event=self.stop, dry_run=False)
+        self.assertEqual(sent.call_count, 5)
+        self.assertEqual(result.status, "stopped")
+        self.assertIn("已输入 5/100", result.message)
+        self.assertEqual(result.history[-1]["action"]["text"], "前五个汉字")
+        thread = TaskThread("模拟输入")
+        thread.add_round("模拟输入", result.message, status="stopped")
+        thread.set_steps(result.history)
+        for chat in (True, False):
+            prompt, history = thread.prepare("换成另一段", include_steps=chat)
+            self.assertIn("前五个汉字", prompt)
+            self.assertIn("换成另一段", prompt)
+            self.assertNotIn("后后", str(history))
+
+    def test_switching_control_or_window_mid_typing_stops_before_next_character(self):
+        original = InputFocus(101, 102, 1234567)
+        for new in (InputFocus(101, 103, 1234567), InputFocus(301, 302, 7654321)):
+            with self.subTest(new=new), patch("superdive.actions.input_focus",
+                                               side_effect=[original, original, new]), \
+                    patch("superdive.actions._send_inputs") as send:
+                with self.assertRaises(InputInterrupted) as error:
+                    self.executor.execute({"action": "type", "text": "测试"},
+                                          replace(make_frame(1), focus=original), self.stop)
+                self.assertEqual(send.call_count, 1)
+                self.assertEqual(error.exception.typed, 1)
+
+    def test_drag_releases_at_current_point_on_stop(self):
+        def send(msg, x, y, *args):
+            if msg == 0x200 and args:
+                self.stop.set()
+
+        with patch("superdive.actions._WindowPointer") as ptr:
+            ptr.return_value.send.side_effect = send
+            with self.assertRaises(InputInterrupted):
+                self.executor.execute({"action": "drag", "from_x": 1, "from_y": 2,
+                                       "to_x": 71, "to_y": 72}, make_frame(1), self.stop)
+            calls = ptr.return_value.send.call_args_list
+            self.assertEqual(calls[-1].args, (0x202, *calls[-2].args[1:3]))
+            self.assertNotEqual(calls[-1].args[1:], (142, 144))
+
+    def test_combo_releases_only_keys_that_went_down(self):
+        with patch("superdive.actions._key_down", side_effect=lambda vk: self.stop.set()) as down, \
+                patch("superdive.actions._key_up") as up:
+            with self.assertRaises(InputInterrupted):
+                self.executor.execute({"action": "key", "keys": ["ctrl", "shift", "a"]},
+                                      make_frame(1), self.stop)
+            down.assert_called_once_with(0x11)
+            up.assert_called_once_with(0x11)
+
+    def test_cancel_launch_never_forces_new_window_to_foreground(self):
+        with patch("superdive.actions.find_start_menu_shortcut", return_value="stub.lnk"), \
+                patch("superdive.actions._list_candidate_windows", return_value=[]), \
+                patch("superdive.actions.os.startfile", side_effect=lambda _: self.stop.set(), create=True), \
+                patch("superdive.actions._activate_window") as activate:
+            with self.assertRaises(InputInterrupted):
+                self.executor.execute({"action": "launch", "app": "WPS"}, make_frame(1), self.stop)
+            activate.assert_not_called()
+
+    def test_blocking_model_cannot_hold_loop_or_apply_late_response(self):
+        started, release, returned = threading.Event(), threading.Event(), threading.Event()
+
+        def slow(*args, **kwargs):
+            started.set()
+            release.wait(3)
+            returned.set()
+            return {"action": "click", "x": 1, "y": 2}
+
+        executor = FakeExecutor()
+        planner = Mock(plan=slow)
+        outcomes = []
+        worker = threading.Thread(target=lambda: outcomes.append(run_task(
+            "改柱状图", planner, FakeSampler(), executor=executor, dry_run=False, stop_event=self.stop)))
+        worker.start()
+        try:
+            self.assertTrue(started.wait(1))
+            self.stop.set()
+            worker.join(0.6)
+            self.assertFalse(worker.is_alive())
+            self.assertEqual(outcomes[0].status, "stopped")
+        finally:
+            release.set()
+        self.assertTrue(returned.wait(1))
+        self.assertEqual(executor.calls, [])
+
+    def test_cancel_waiting_for_first_screenshot(self):
+        sampler = ScreenSampler()
+        timer = threading.Timer(0.04, self.stop.set)
+        timer.start()
+        started = time.monotonic()
+        result = run_task("test", ScriptedPlanner([]), sampler, executor=FakeExecutor(),
+                          dry_run=False, stop_event=self.stop)
+        timer.join()
+        self.assertEqual(result.status, "stopped")
+        self.assertLess(time.monotonic() - started, 0.6)
+
+    def test_click_is_rechecked_after_confirmation(self):
+        executor = FakeExecutor()
+        sampler = FakeSampler()
+        sampler.current_frame = lambda: replace(make_frame(1), focus=InputFocus(11, 22, 33))
+        planner = ScriptedPlanner([{"action": "click", "x": 5, "y": 1, "requires_confirmation": True}])
+        confirm = Mock(return_value=True)
+        outcome = run_task("test", planner, sampler, executor=executor, confirm_action=confirm, dry_run=False)
+        confirm.assert_called_once()
+        self.assertEqual(outcome.status, "paused")
+        self.assertEqual(executor.calls, [])
+
+    def test_local_change_ignores_clock_but_rejects_popup(self):
+        def screen(image, name):
+            f = io.BytesIO()
+            image.save(f, format="JPEG")
+            return Frame(0, 0, 320, 180, 320, 180, (0, 0), name, f.getvalue())
+
+        image = Image.new("RGB", (320, 180), "white")
+        original = screen(image, "1")
+        image.paste("black", (285, 160, 319, 179))
+        click = {"action": "click", "x": 100, "y": 90}
+        self.assertFalse(_target_changed(original, screen(image, "2"), click))
+        image.paste("black", (65, 65, 155, 115))
+        self.assertTrue(_target_changed(original, screen(image, "3"), click))
+
+    def test_confirmation_is_explicit_and_only_good_for_one_action(self):
+        key = {"action": "key", "keys": ["delete"]}
+        executor = FakeExecutor()
+        result = run_task("test", ScriptedPlanner([key]), FakeSampler(), executor=executor, dry_run=False)
+        self.assertEqual(result.status, "needs_confirmation")
+        self.assertEqual(executor.calls, [])
+        decisions = Mock(side_effect=[True, False])
+        result = run_task("test", ScriptedPlanner([key, key]), FakeSampler(), executor=executor,
+                          dry_run=False, confirm_action=decisions)
+        self.assertEqual(result.status, "needs_confirmation")
+        self.assertEqual(executor.calls, ["key"])
+        self.assertEqual(decisions.call_count, 2)
+
+    def test_request_for_confirmation_is_not_completion(self):
+        for cmd in ({"action": "done", "summary": "需要你确认后才能发送，目前还没有发送。"},
+                    {"action": "done", "status": "needs_confirmation", "summary": "确认一下"},
+                    {"action": "key", "keys": ["enter"], "thought": "发送消息"},
+                    {"action": "click", "x": 124, "y": 80, "thought": "Delete this file"}):
+            with self.subTest(cmd=cmd):
+                executor = FakeExecutor()
+                result = run_task("test", ScriptedPlanner([cmd]), FakeSampler(), executor=executor,
+                                  dry_run=False)
+                self.assertEqual(result.status, "needs_confirmation")
+                self.assertEqual(executor.calls, [])

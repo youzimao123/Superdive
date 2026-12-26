@@ -99,10 +99,10 @@ class ConsentDialog(Dialog):
         panel.setStyleSheet("QFrame#permissions { background: #F2F7FE; border-radius: 14px; }")
         details = column(panel, 15, (18, 18, 18, 18))
         for name, title, detail in (
-            ("camera", "屏幕", "运行时每秒采集两次主屏，截图默认不保存。"),
+            ("camera", "屏幕", "运行时采集主屏，操作前核对目标。出错时可能保存诊断截图。"),
             ("pointer", "操作", "可以移动鼠标、点击、输入文字和打开应用。"),
             ("cloud", "数据", "使用在线模型时，任务和截图会发给你选的服务商。操作日志保存在本机。"),
-            ("stop", "停止", "点停止或连按两次 Esc。单次最多 60 步或 15 分钟。"),
+            ("stop", "停止", "点「改要求」暂停，点「停止」或连按两次 Esc 结束本轮。"),
         ):
             line = row(gap=12)
             line.addWidget(glyph(name, BLUE, 19), 0, Qt.AlignmentFlag.AlignTop)

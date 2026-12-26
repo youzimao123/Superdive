@@ -187,6 +187,10 @@ class Activity(QWidget):
         error = event.get("error")
         details = event.get("error_details") if isinstance(event.get("error_details"), dict) else {}
         description = describe(action)
+        if event.get("interrupted"):
+            description = str(event["result"]).removeprefix("INTERRUPTED: ")
+            self.add("中断", description, BLUE)
+            return description
         if error:
             description = str(error) if action is None else f"{description} · {error}"
             hint = str(details.get("hint") or "").strip()

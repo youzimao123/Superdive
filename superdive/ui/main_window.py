@@ -98,11 +98,14 @@ class MainWindow(QWidget):
         self.art_height = (self.hero - self.art_offset) / .776
         self.preview = False
         self.running = False
+        self.resuming = False
         self.voice_state = "idle"
         self._build(voice_input, voice_output, voice_continuous, h)
         self.set_preview(False)
         self.set_voice_state("idle")
         self.focus_task = QShortcut("Ctrl+L", self, self.editor.setFocus)
+        self.cancel_edit = QShortcut("Esc", self, self.stop_requested.emit)
+        self.cancel_edit.setEnabled(False)
 
     def _build(self, voice_input, voice_output, voice_continuous, h):
         compact = self.compact
@@ -251,7 +254,7 @@ class MainWindow(QWidget):
             self.run_button.setToolTip("停止任务  Esc × 2")
             tint(self.run_button, "danger", "stop", radius=14, size=18)
         else:
-            self.run_button.setText("开始预览" if preview else "开始执行")
+            self.run_button.setText("开始预览" if preview else "继续执行" if self.resuming else "开始执行")
             self.run_button.setToolTip(self.run_button.text() + "  Ctrl+Enter")
             tint(self.run_button, "primary", "up", radius=14, size=20)
         self.run_button.setAccessibleName(self.run_button.text())
@@ -263,8 +266,16 @@ class MainWindow(QWidget):
         self.model_button.setEnabled(not running)
         self.settings_button.setEnabled(not running)
         self.mic.setEnabled(not running)
+        self.summon.setText("改要求" if running and not self.preview else "唤起悬浮条")
+        self.summon.setAccessibleName(self.summon.text())
         for item in self.activity.examples:
             item.setEnabled(not running)
+        self.set_preview(self.preview)
+
+    def set_resuming(self, enabled):
+        self.resuming = enabled
+        self.cancel_edit.setEnabled(enabled)
+        self.editor.setPlaceholderText("输入新要求，或直接按 Ctrl+Enter 接着做" if enabled else PLACEHOLDER)
         self.set_preview(self.preview)
 
     def set_voice_state(self, state):

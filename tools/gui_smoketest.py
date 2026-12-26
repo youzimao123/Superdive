@@ -128,6 +128,7 @@ def exercise(client: SuperdiveApp):
     snapshot(b, "bar-running")
     wait_for(lambda: not client.session_active)
     assert client.last_result.status == "done" and not w.preview
+    assert not w.isVisible(), "completion should not cover the user's target window"
     assert b.continue_button.text() == "新任务"
     assert not overlay.isVisible() and not client.consent_path.exists()
     records = [json.loads(line) for line in client.current_log.read_text(encoding="utf-8").splitlines()]
@@ -136,6 +137,28 @@ def exercise(client: SuperdiveApp):
     snapshot(w, "complete")
     snapshot(b, "bar-complete")
     print("decline, mock execution, JSON log, click-through overlay, capture exclusion")
+
+    b.continue_button.click()
+    b.entry.insert("打开图表")
+    QTest.keyClick(b.entry, Qt.Key.Key_Return)
+    thread_id = client._session_thread.thread_id
+    assert b.revise_button.isVisible() and client.hotkey.trigger()
+    wait_for(lambda: not client.session_active and b.entry.isVisible())
+    assert client.last_result.status == "paused" and b.resume_go.isVisible()
+    assert not b.entry.text()
+    b.entry.insert("换成折线图")
+    snapshot(b, "bar-revise")
+    QTest.keyClick(b.entry, Qt.Key.Key_Return)
+    assert client.session_active and "换成折线图" in client._last_task
+    b.stop_button.click()
+    wait_for(lambda: not client.session_active)
+    assert b.resume_button.text() == "接着做" and b.change_button.isVisible()
+    snapshot(b, "bar-stopped")
+    b.resume_button.click()
+    assert client.session_active and client._session_thread.thread_id == thread_id
+    wait_for(lambda: not client.session_active)
+    assert client.last_result.status == "done" and len(client._task_thread.rounds) == 3
+    print("hotkey pause, keyboard revision, stop, explicit resume on the same thread")
 
     b.continue_button.click()
     assert not w.editor.toPlainText()
@@ -151,6 +174,8 @@ def exercise(client: SuperdiveApp):
     assert client.hotkey.trigger()
     wait_for(b.isVisible)
     assert b.entry.text() == "test"
+    b.expand_button.click()
+    wait_for(w.isVisible)
     w.voice_input.click()
     assert b.mic.isHidden() and w.mic.isHidden()
     w.voice_input.click()

@@ -102,6 +102,9 @@ _ACTION_PROPERTIES = {
     "to_y": _property("number", "Drag end y, normalized 0..1000."),
     "seconds": _property("number", "Wait duration in seconds (0..10)."),
     "summary": _property("string", "Short summary, for action done."),
+    "status": _property("string", "For done: distinguish completion from waiting for the user.",
+                        enum=["done", "needs_confirmation", "blocked", "unverified"]),
+    "requires_confirmation": _property("boolean", "True for sends, deletions or other sensitive actions."),
     "clear": _property("boolean", "For action draw: true wipes the whiteboard first; use alone to erase."),
     "note": _property("string", "For action draw: short explanation card text, plain language, <=700 chars."),
     "title": _property("string", "For action draw: optional short card title."),
@@ -346,6 +349,8 @@ class QwenRealtimePlanner:
             session = self._session_factory()
             if hasattr(session, "connect"):
                 session.connect()
+            if self._closed or (self._stop_event is not None and self._stop_event.is_set()):
+                raise PlannerError("已取消连接")
             self._session = session
             self._events = iter(session.events()) if hasattr(session, "events") else None
             self._turns_in_session = 0
@@ -584,6 +589,8 @@ class QwenRealtimePlanner:
             # not just the first image of the session.  This is digital
             # silence, not microphone capture.
             image_b64, sent_width, sent_height = _prepare_realtime_image(frame)
+            if self._closed or (self._stop_event is not None and self._stop_event.is_set()):
+                raise PlannerError("已取消当前请求")
             session.append_audio(_SILENT_AUDIO_B64)
             session.append_video(image_b64)
             session.commit()
@@ -700,6 +707,8 @@ class QwenRealtimePlanner:
                             "Call computer_action again with STRICTLY valid JSON, including both the x and y keys, "
                             "e.g. {\"action\":\"click\",\"x\":305,\"y\":194}."
                         )
+                    if self._closed or (self._stop_event is not None and self._stop_event.is_set()):
+                        raise PlannerError("已取消当前请求")
                     detail = " Details: %s" % failure_text[:500]
                     if calls and calls[0][0]:
                         session.create_item({

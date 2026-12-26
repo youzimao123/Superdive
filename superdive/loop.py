@@ -6,12 +6,13 @@ import io
 import json
 import threading
 import time
+from concurrent.futures import Future
 from dataclasses import dataclass, field, replace
 from typing import Any, Callable
 
-from .actions import ActionError, normalize_action, scale_point
+from .actions import ActionError, InputInterrupted, check_input, normalize_action, scale_point
 from .capture import Frame
-from .safety import blocked_reason
+from .safety import blocked_reason, completion_status, confirmation_reason
 
 
 _LOOP_GUARD_ACTIONS = {"click", "double_click", "type", "key", "launch", "scroll", "drag"}
@@ -143,6 +144,69 @@ def _notify(callback: Callable[[dict[str, Any]], None] | None, **event: Any) -> 
         callback(event)
 
 
+def _plan_step(planner, task, frame, history, dry_run, stop):
+    """Only the loop owns the executor. A slow network reply can never issue input."""
+    ready = threading.Event()
+    reply = Future()
+
+    def request():
+        try:
+            check_input(stop)
+            reply.set_result(planner.plan(task, frame, history, dry_run=dry_run))
+        except Exception as exc:
+            reply.set_exception(exc)
+        finally:
+            ready.set()
+
+    threading.Thread(target=request, name="superdive-plan", daemon=True).start()
+    while not ready.wait(0.025):
+        check_input(stop)
+    check_input(stop)
+    return reply.result()
+
+
+def _target_changed(before: Frame, now: Frame, action: dict[str, Any]) -> bool:
+    """Compare the local target, ignoring timers and animations elsewhere."""
+    if (before.focus != now.focus or before.width != now.width or before.height != now.height
+            or before.screen_width != now.screen_width or before.screen_height != now.screen_height):
+        return True
+    if before.digest == now.digest:
+        return False
+    if action["action"] in ("type", "key"):
+        return _screens_meaningfully_changed(before, now)
+    if action["action"] == "drag":
+        points = [(action["from_x"], action["from_y"]), (action["to_x"], action["to_y"])]
+    elif "x" in action:
+        points = [(action["x"], action["y"])]
+    else:
+        points = [before.pointer_in_screenshot()]
+    from PIL import Image, ImageChops
+
+    with Image.open(io.BytesIO(before.jpeg)) as a, Image.open(io.BytesIO(now.jpeg)) as b:
+        for x, y in points:
+            x, y = int(x), int(y)
+            bounds = (max(0, x-36), max(0, y-24), min(a.width, x+37), min(a.height, y+25))
+            left = a.crop(bounds).convert("L")
+            right = b.crop(bounds).convert("L")
+            hist = ImageChops.difference(left, right).histogram()
+            if sum(hist[28:]) > sum(hist) * 0.06:
+                return True
+    return False
+
+
+def _check_target(sampler, frame, action, stop):
+    check_input(stop)
+    current = getattr(sampler, "current_frame", None)
+    if callable(current) and action["action"] in ("click", "double_click", "drag", "scroll", "type", "key"):
+        try:
+            changed = _target_changed(frame, current(), action)
+        except Exception as exc:
+            raise InputInterrupted("无法重新核对目标，请检查窗口后继续") from exc
+        if changed:
+            raise InputInterrupted("窗口、焦点或目标区域已变化，已暂停本步")
+    check_input(stop)
+
+
 def run_task(
     task: str,
     planner: Any,
@@ -156,6 +220,7 @@ def run_task(
     stop_event: threading.Event | None = None,
     on_step: Callable[[dict[str, Any]], None] | None = None,
     initial_history: list[dict[str, Any]] | None = None,
+    confirm_action: Callable[[str], bool] | None = None,
 ) -> LoopResult:
     """Run one task.
 
@@ -167,6 +232,9 @@ def run_task(
 
     started = time.monotonic()
     stop_event = stop_event or threading.Event()
+    bind_sampler = getattr(sampler, "bind_stop_event", None)
+    if callable(bind_sampler):
+        bind_sampler(stop_event)
     bind_stop = getattr(planner, "bind_stop_event", None)
     if callable(bind_stop):
         try:
@@ -185,12 +253,15 @@ def run_task(
     real_retry_used_keys: set[str] = set()
     done_guard_used = False
     failure_state: dict[str, Any] = {"counts": {}, "total": 0}
+    first_action_at: float | None = None
 
     def elapsed() -> float:
         return time.monotonic() - started
 
     def timing_fields(model_seconds: float, step_started: float) -> dict[str, Any]:
         return {
+            "step_end_ms": round(elapsed() * 1000),
+            "first_action_ms": first_action_at,
             "model_seconds": round(model_seconds, 3),
             "step_seconds": round(time.monotonic() - step_started, 3),
             "planner_timing": getattr(planner, "last_timing", None),
@@ -213,7 +284,11 @@ def run_task(
         message = summary + ("。" + hint if hint else "")
         return LoopResult("stalled", step, message, history, elapsed())
 
+    if stop_event.is_set():
+        return LoopResult("stopped", 0, "已急停", history, elapsed())
     frame: Frame | None = sampler.latest(timeout=6.0)
+    if stop_event.is_set():
+        return LoopResult("stopped", 0, "已急停", history, elapsed())
     if frame is None:
         detail = getattr(sampler, "last_error", None) or "未采集到画面"
         return LoopResult("error", 0, "截屏失败：%s" % detail, history, elapsed())
@@ -221,8 +296,10 @@ def run_task(
     if dry_run:
         plan_started = time.monotonic()
         try:
-            raw = planner.plan(task, frame, [], dry_run=True)
+            raw = _plan_step(planner, task, frame, history, True, stop_event)
         except Exception as exc:
+            if stop_event.is_set():
+                return LoopResult("stopped", 0, "已取消预览", history, elapsed())
             model_seconds = time.monotonic() - plan_started
             _notify(on_step, step=1, frame=frame, action_raw=None, action=None, result="", error=str(exc),
                     **timing_fields(model_seconds, plan_started))
@@ -298,11 +375,16 @@ def run_task(
                             last_result = str(history[-1].get("result") or "") if history else ""
                             already_real = "via real mouse" in last_result
                             already_retried = signature in real_retry_used_keys
-                            if callable(retry_execute) and not already_real and not already_retried:
+                            if (callable(retry_execute) and not already_real and not already_retried
+                                    and not confirmation_reason(previous_action, task)):
                                 real_retry_used_keys.add(signature)
                                 retry_started = time.monotonic()
                                 try:
-                                    retry_result = retry_execute(previous_action, frame, stop_event)
+                                    _check_target(sampler, next_frame, previous_action, stop_event)
+                                    retry_result = retry_execute(previous_action, next_frame, stop_event)
+                                except InputInterrupted as exc:
+                                    return LoopResult("stopped" if stop_event.is_set() else "paused",
+                                                      step - 1, str(exc), history, elapsed())
                                 except Exception as exc:
                                     details = _failure_details(exc)
                                     result = "ERROR: %s: %s" % (type(exc).__name__, exc)
@@ -395,7 +477,7 @@ def run_task(
         step_started = time.monotonic()
         plan_started = step_started
         try:
-            raw = planner.plan(task, frame, history, dry_run=False)
+            raw = _plan_step(planner, task, frame, history, False, stop_event)
         except Exception as exc:
             model_seconds = time.monotonic() - plan_started
             if stop_event.is_set():
@@ -422,6 +504,15 @@ def run_task(
             continue
 
         if action["action"] == "done":
+            status = completion_status(action)
+            if status != "done":
+                summary = action.get("summary", status)
+                _notify(on_step, step=step, frame=frame, action_raw=raw, action=action,
+                        result=status + ": " + summary, error=None, **timing_fields(model_seconds, step_started))
+                history.append({"action": action, "result": status + ": " + summary})
+                return LoopResult(status, step, summary, history, elapsed())
+            if done_guard_used and last_observation_changed is False:
+                return LoopResult("unverified", step, "画面仍未变化，无法确认上一步是否生效。", history, elapsed())
             # A send/click/type often needs a moment before the UI shows its
             # result. Reject the first "done" if the last state-changing action
             # left the screen unchanged; ask the model to wait and verify.
@@ -453,12 +544,32 @@ def run_task(
             history.append({"action": action, "result": result})
             continue
 
+        reason = confirmation_reason(action, task)
+        if reason and (confirm_action is None or not confirm_action(reason)):
+            if stop_event.is_set():
+                return LoopResult("stopped", step - 1, "已急停", history, elapsed())
+            return LoopResult("needs_confirmation", step - 1, "尚未执行：" + reason, history, elapsed())
+        if elapsed() >= max_seconds:
+            return LoopResult("timeout", step - 1, "超过最长运行时间 %.0fs" % max_seconds, history, elapsed())
         try:
+            _check_target(sampler, frame, action, stop_event)
+            if first_action_at is None and action["action"] != "wait":
+                first_action_at = round(elapsed() * 1000)
             result = executor.execute(action, frame, stop_event)
             if "x" in action:
                 virtual_cursor = scale_point(action["x"], action["y"], frame)
             elif action["action"] == "drag":
                 virtual_cursor = scale_point(action["to_x"], action["to_y"], frame)
+        except InputInterrupted as exc:
+            status = "stopped" if stop_event.is_set() else "paused"
+            partial = dict(action)
+            if action["action"] == "type":
+                partial["text"] = action["text"][:exc.typed or 0]
+            note = "INTERRUPTED: " + str(exc) + "。请先检查当前画面，不要重复已完成的部分。"
+            history.append({"action": partial, "result": note})
+            _notify(on_step, step=step, frame=frame, action_raw=partial, action=partial,
+                    result=note, error=None, interrupted=True, **timing_fields(model_seconds, step_started))
+            return LoopResult(status, step if exc.typed else step - 1, str(exc), history, elapsed())
         except Exception as exc:
             details = _failure_details(exc)
             result = "ERROR: %s: %s" % (type(exc).__name__, exc)
@@ -476,8 +587,8 @@ def run_task(
         history.append({"action": action, "result": result})
         previous_action = action
         last_executed_action = action
-        done_guard_used = False
         if action["action"] not in ("wait", "move"):
+            done_guard_used = False
             failure_state["counts"].clear()
             failure_state["total"] = 0
         if stop_event.is_set():

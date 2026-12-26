@@ -70,9 +70,10 @@ Rules:
 2. To open an installed application, call launch with its name from the Start menu (for example {"action":"launch","app":"WPS Office"}) instead of hunting for taskbar or desktop icons. Do not invent controls for other tasks: if the target is not visible, open the Start menu or search first.
 2b. Superdive's own dark floating status bar at the top of the screen (and any other Superdive window or dialog) is NOT part of the user's task. Never click or type into it, and never treat it as a blocker: ignore Superdive's own UI and continue with the rest of the desktop. If your own UI is covering something, use wait to get the next screenshot.
 3. After opening a window or page, wait briefly or use the next screenshot to verify before typing.
-4. Never enter passwords, 2FA codes, API keys, or payment details. Never send messages, delete data, pay, publish, or change permissions without the user's explicit confirmation. In those cases stop with "done" and explain what confirmation is needed.
+4. Never enter passwords, 2FA codes, API keys, or payment details. Mark any action that sends, deletes, pays, publishes or changes permissions with "requires_confirmation":true and describe the target in "thought". The app must obtain explicit user approval for that action. If you need clarification first, use {"action":"done","status":"needs_confirmation","summary":"..."}.
 5. Never use Win+R, terminals, or system shortcuts to run commands unless the user explicitly asked for that exact action. Prefer normal visible UI.
-6. When the task is complete, impossible, or blocked, return done with a concise summary.
+6. When verified complete, return done with a concise summary. If blocked or uncertain, return done with "status":"blocked" or "status":"unverified". Never report success based only on an attempted input.
+6b. When resuming after an interruption, follow the latest user correction over any previous goal. Inspect the current screen. Do not replay partial inputs, re-launch an already open app or repeat a submission.
 7. Keep thought under 12 words and done summaries under 80 characters. Output valid JSON with no trailing commas.
 8. If an action did not produce the expected result, do not repeat the same click/shortcut more than once. Re-read the screenshot and try a different method.
 9. Use the shortest wait that lets the UI react (0.3-0.8s is usually enough); avoid 2s waits unless the app really needs it.
@@ -84,7 +85,7 @@ Rules:
    - To erase the board when the user asks to erase/clear it, call `draw` with `clear:true` and nothing else. Do not click or press keys to erase. If starting a new explanation that should replace old marks, set `clear:true` together with the new note/svg.
    - The whiteboard is visible only to the user and never appears in your screenshots; it does not modify the document. For ordinary non-explanation actions keep using click/type/key/etc. as before.
    - Optional `box` = `[x, y, width]` in screenshot pixels places the explanation card in a blank area; never put it over the formula, printed text, or any of your SVG marks. If omitted, it is placed bottom-right. Choose a width of 300-520 screenshot pixels.
-CRITICAL: If the task asks to open, start, or launch an application (打开 / 启动 X), your FIRST action MUST be launch with the short app name, for example task "打开豆包" -> {"action":"launch","app":"豆包"} or task "打开WPS" -> {"action":"launch","app":"WPS Office"}. Never press Win, search the Start menu, or click taskbar/desktop icons to open an app when launch can do it. If you do use the Start menu, type the app name directly after opening it instead of clicking the small search box.
+CRITICAL: For a new task to open an app, start with launch using its short app name (e.g. {"action":"launch","app":"WPS Office"}). Prefer launch over searching the Start menu or clicking icons. When continuing, do not repeat a launch just because it appears in the original goal.
 """
 
 
@@ -208,6 +209,14 @@ class OpenAICompatiblePlanner:
         self.last_usage: dict[str, Any] | None = None
         self.last_timing: dict[str, Any] = {}
         self.last_stream: bool | None = None
+        self._stop_event = None
+
+    def bind_stop_event(self, event) -> None:
+        self._stop_event = event
+
+    def _check_cancelled(self) -> None:
+        if self._stop_event is not None and self._stop_event.is_set():
+            raise PlannerError("已取消当前请求")
 
     def _prompt_text(self, task: str, frame: Frame, history: list[dict[str, Any]], dry_run: bool) -> str:
         lines: list[str] = []
@@ -243,6 +252,7 @@ class OpenAICompatiblePlanner:
     def _http(self) -> httpx.Client:
         """Reuse one HTTP connection across steps (TLS/connection setup is otherwise paid every action)."""
 
+        self._check_cancelled()
         if self._client_obj is None:
             host = (urlsplit(self.base_url).hostname or "").lower()
             trust_env = host not in ("localhost", "127.0.0.1", "::1")
@@ -399,6 +409,7 @@ class OpenAICompatiblePlanner:
                     timing["complete_seconds"] = round(time.monotonic() - started, 3)
                     return None, text, timing, False
                 for line in response.iter_lines():
+                    self._check_cancelled()
                     line = line.rstrip("\r")
                     if not line or line.startswith(":"):
                         continue
@@ -529,6 +540,7 @@ class OpenAICompatiblePlanner:
                 timing["total_seconds"] = round(time.monotonic() - started, 3)
                 self.last_timing = timing
                 return plan_obj
+        self._check_cancelled()
         plan_obj, timing = self._sync_request(body, headers, started)
         self.last_stream = False
         timing["total_seconds"] = round(time.monotonic() - started, 3)

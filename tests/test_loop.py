@@ -397,8 +397,8 @@ class LoopTests(unittest.TestCase):
         executor = FakeExecutor()
         result = run_task("task", planner, DigestSampler(["a", "a", "a"]),
                           executor=executor, dry_run=False, max_steps=6, settle_seconds=0.0)
-        self.assertEqual(result.status, "done")
-        self.assertEqual(result.message, "second")
+        self.assertEqual(result.status, "unverified")
+        self.assertIn("无法确认", result.message)
         self.assertEqual(executor.calls, ["click"])
 
     def test_real_jpeg_screen_comparison_ignores_reencode_noise_but_sees_ui_change(self):

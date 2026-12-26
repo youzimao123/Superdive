@@ -56,8 +56,9 @@ def default_planner() -> str:
 
 class SuperdiveApp(QObject):
     # Worker threads only communicate through queued signals. Widgets stay on the GUI thread.
-    step_ready = Signal(dict)
-    finished = Signal(object)
+    step_ready = Signal(int, dict)
+    finished = Signal(int, object)
+    review_requested = Signal(int, str, object)
     voice_ready = Signal(str, str, int)
     summoned = Signal()
 
@@ -100,6 +101,11 @@ class SuperdiveApp(QObject):
         self._session_seed_history: list[dict[str, Any]] = []
         self._current_board_used = False
         self._session_display_task = ""
+        self._generation = 0
+        self._editing_requested = False
+        self._resume_pending = False
+        self._approval: threading.Event | None = None
+        self._started_at = 0.0
 
         voice_input = env_flag("SUPERDIVE_VOICE_INPUT")
         self.window = MainWindow(voice_input=voice_input, voice_output=env_flag("SUPERDIVE_VOICE_OUTPUT"),
@@ -130,7 +136,7 @@ class SuperdiveApp(QObject):
         w.stop_requested.connect(self.stop_session)
         w.settings_requested.connect(self.open_settings)
         w.activity.open_logs.connect(self._open_logs)
-        w.bar_requested.connect(bar.summon)
+        w.bar_requested.connect(self._summon)
         w.mode_changed.connect(self._mode)
         w.voice_input.toggled.connect(self._save_voice)
         w.voice_continuous.toggled.connect(self._save_voice)
@@ -144,13 +150,17 @@ class SuperdiveApp(QObject):
         bar.open_settings.connect(self.open_settings)
         bar.toggle_preview.connect(lambda: self._mode(not w.preview))
         bar.stop.connect(self.stop_session)
+        bar.revise.connect(self.pause_session)
+        bar.approve.connect(self._approve)
+        bar.resume.connect(self.start_task)
         bar.reset_consent.connect(self.reset_consent)
         bar.execute_preview.connect(self._from_preview)
         bar.new_task.connect(self._new_task)
         bar.continue_task.connect(self._continue_task)
         bar.quit.connect(self.quit_app)
-        self.step_ready.connect(self._on_step, Qt.ConnectionType.QueuedConnection)
-        self.finished.connect(self._finish, Qt.ConnectionType.QueuedConnection)
+        self.step_ready.connect(self._worker_step, Qt.ConnectionType.QueuedConnection)
+        self.finished.connect(self._worker_finished, Qt.ConnectionType.QueuedConnection)
+        self.review_requested.connect(self._review, Qt.ConnectionType.QueuedConnection)
         self.voice_ready.connect(self._transcribed, Qt.ConnectionType.QueuedConnection)
         self.summoned.connect(self._summon, Qt.ConnectionType.QueuedConnection)
 
@@ -178,6 +188,8 @@ class SuperdiveApp(QObject):
         if modal is not None:
             modal.raise_()
             modal.activateWindow()
+        elif self.session_active and not self._preview:
+            self.pause_session()
         else:
             self.topbar.summon()
 
@@ -217,17 +229,27 @@ class SuperdiveApp(QObject):
 
     def _mode(self, preview: bool):
         if not self.session_active:
+            if self._resume_pending and preview:
+                self._set_resume_pending(False)
             self.window.set_preview(preview)
             self.topbar.set_mode(preview)
 
+    def _set_resume_pending(self, pending, detail=""):
+        self._resume_pending = pending
+        self.topbar.set_resuming(pending, detail)
+        self.window.set_resuming(pending)
+
     def _new_task(self):
         if not self.session_active:
+            self._cancel_dictation()
+            self._set_resume_pending(False)
             if self._continuous_active:
                 self._end_continuous()
             self.overlay.clear_board()
             self._task_thread = None
             self._session_thread = None
             self.window.editor.clear()
+            self.topbar.entry.setPlaceholderText("想让电脑做什么？")
             self.window.activity.show_tab(0)
             self.topbar.edit()
 
@@ -239,6 +261,8 @@ class SuperdiveApp(QObject):
             self._end_continuous(show_idle=False)
         self.window.editor.clear()
         self.topbar.entry.clear()
+        if not self._resume_pending:
+            self.topbar.entry.setPlaceholderText("接着上一步，你想改什么？")
         self.window.activity.show_tab(0)
         self.topbar.edit()
 
@@ -328,6 +352,9 @@ class SuperdiveApp(QObject):
         if task is None:
             task = self.window.editor.toPlainText().strip()
         task = task.strip()
+        if not task and self._resume_pending and self._task_thread and not self.window.preview:
+            task = "按最近一次要求继续。先检查当前画面和已完成部分，只做剩下的步骤，不重复输入或提交。"
+            display_task = "从中断处继续"
         if not task:
             if self.window.isActiveWindow():
                 self.window.editor.setFocus()
@@ -375,6 +402,11 @@ class SuperdiveApp(QObject):
     def _begin(self, task: str, planner: Any, preview: bool, *, display_task: str | None = None,
                thread: TaskThread | None = None, continuing: bool = False,
                seed_history: list[dict[str, Any]] | None = None):
+        self._generation += 1
+        self._started_at = time.monotonic()
+        self._editing_requested = False
+        self._approval = None
+        self._set_resume_pending(False)
         self._last_task = task
         self._session_display_task = display_task or task
         self._session_thread = thread or TaskThread(goal=display_task or task)
@@ -401,6 +433,7 @@ class SuperdiveApp(QObject):
                 "thread_id": self._session_thread.thread_id,
                 "turn": len(self._session_thread.rounds) + 1,
                 "continued": continuing,
+                "generation": self._generation,
                 "started_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "app_version": __version__,
             }, ensure_ascii=False, indent=2), encoding="utf-8")
         except OSError:
@@ -425,20 +458,33 @@ class SuperdiveApp(QObject):
             return
         self.sampler.start()
         planner, self._planner = self._planner, None
-        args = (self._last_task, planner, self.sampler, self._preview, self.stop_event,
+        args = (self._generation, self._last_task, planner, self.sampler, self._preview, self.stop_event,
                 list(self._session_seed_history))
         threading.Thread(target=self._worker, args=args, name="superdive-gui-worker", daemon=True).start()
 
-    def _worker(self, task, planner, sampler, preview, stop, initial_history=None):
+    def _worker(self, generation, task, planner, sampler, preview, stop, initial_history=None):
+        def confirm(reason):
+            approved = threading.Event()
+            self.review_requested.emit(generation, reason, approved)
+            deadline = time.monotonic() + 60
+            while not approved.wait(0.025):
+                if stop.is_set() or time.monotonic() >= deadline:
+                    return False
+            return not stop.is_set()
+
         try:
             result = run_task(task, planner, sampler, executor=None if preview else WindowsExecutor(),
                               dry_run=preview, max_steps=MAX_STEPS, max_seconds=MAX_SECONDS,
-                              stop_event=stop, on_step=self.step_ready.emit,
+                              stop_event=stop, on_step=lambda event: self.step_ready.emit(generation, event),
+                              confirm_action=confirm,
                               initial_history=initial_history)
             if preview and stop.is_set():
                 result = LoopResult("stopped", result.steps, "已取消预览")
         except Exception as exc:
             result = LoopResult("error", 0, f"{type(exc).__name__} · {exc}")
+        # No more executor calls are possible. Socket shutdown may take longer than input cleanup.
+        try:
+            self.finished.emit(generation, result)
         finally:
             close = getattr(planner, "close", None)
             if close:
@@ -446,14 +492,70 @@ class SuperdiveApp(QObject):
                     close()
                 except Exception:
                     pass
-        self.finished.emit(result)
+
+    def _worker_step(self, generation, event):
+        if generation != self._generation:
+            return
+        if self.stop_event and self.stop_event.is_set() and not event.get("interrupted"):
+            return
+        self._on_step(event)
+
+    def _worker_finished(self, generation, result):
+        if generation != self._generation or not self.session_active or self._closing:
+            return
+        if self.stop_event and self.stop_event.is_set() and result.status != "stopped":
+            result = LoopResult("stopped", result.steps, "已停止", result.history, result.elapsed)
+        self._finish(result)
+
+    def _review(self, generation, reason, approval):
+        if (generation != self._generation or not self.session_active or not self.stop_event
+                or self.stop_event.is_set() or self._closing):
+            return
+        self._approval = approval
+        self.topbar.request_review(reason)
+        self.window.activity.add("等你确认", reason, BLUE, "仅限本次操作，60 秒内有效")
+
+    def _approve(self):
+        if self._approval is None or self.stop_event is None or self.stop_event.is_set():
+            return
+        approval, self._approval = self._approval, None
+        self.topbar.end_review()
+        self.topbar.phase.setText("执行中")
+        self.topbar.status.setText("正在重新核对目标…")
+        self.topbar.status.setToolTip("")
+        # Let the full-width confirmation strip disappear before checking the target.
+        QTimer.singleShot(100, approval.set)
+
+    def pause_session(self):
+        if self.session_active and not self._preview and self.stop_event and not self.stop_event.is_set():
+            self._interrupt(edit=True)
+
+    def _interrupt(self, *, edit):
+        self._editing_requested = edit
+        self.stop_event.set()
+        self._approval = None
+        self.topbar.end_review()
+        self.topbar.revise_button.setEnabled(False)
+        self.topbar.status.setText("正在暂停…" if edit else "正在停止…")
+        if self._launch_timer.isActive():
+            self._finish(LoopResult("stopped", 0, "已停止", self._session_seed_history))
+
+    def _cancel_dictation(self):
+        self._voice_generation += 1
+        if self._recorder is not None:
+            self._recorder.cancel()
+            self._recorder = None
+        self._record_timer.stop()
+        self._voice_state("idle")
 
     def stop_session(self):
         if self.session_active and self.stop_event is not None:
-            self.stop_event.set()
-            self.topbar.status.setText("正在停止…")
-            if self._launch_timer.isActive():
-                self._finish(LoopResult("stopped", 0, "已停止"))
+            self._interrupt(edit=False)
+        elif self._resume_pending:
+            self._cancel_dictation()
+            self.window.editor.clear()
+            self.topbar.entry.clear()
+            self.topbar.show_result("已停止", "已保留进度，等待你主动继续", can_continue=True, resumable=True)
 
     def _save_failure_frame(self, frame, action, label):
         """Save the last screenshot with a red marker at the attempted click."""
@@ -514,7 +616,7 @@ class SuperdiveApp(QObject):
                 self._current_board_used = True
             except Exception as exc:
                 notice(self.topbar, "标注失败", str(exc), danger=True)
-        if not event.get("error"):
+        if not event.get("error") and not event.get("interrupted"):
             target = ("to_x", "to_y") if action.get("action") == "drag" else ("x", "y")
             if all(k in action for k in target):
                 try:
@@ -539,6 +641,7 @@ class SuperdiveApp(QObject):
 
     def _cleanup_session(self):
         self._launch_timer.stop()
+        self._approval = None
         if self._planner is not None:
             close = getattr(self._planner, "close", None)
             if close:
@@ -561,37 +664,65 @@ class SuperdiveApp(QObject):
     def _finish(self, result: LoopResult):
         if self._closing:
             return
+        edit = self._editing_requested and not self._preview and result.status == "stopped"
+        self._editing_requested = False
+        if edit:
+            result = LoopResult("paused", result.steps, result.message, result.history, result.elapsed)
         was_continuous = self._continuous_active
         self.last_result = result
+        stop_at = getattr(self.stop_event, "requested_at", None)
         self._cleanup_session()
+        if self.current_log is not None:
+            now = time.monotonic()
+            report = {
+                "status": result.status, "steps": result.steps,
+                "elapsed_ms": round((now - self._started_at) * 1000),
+                "stop_ack_ms": round((now - stop_at) * 1000) if isinstance(stop_at, (float, int)) else None,
+            }
+            try:
+                self.current_log.with_name("result.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
+            except OSError:
+                self.window.activity.add("提示", "未能保存本轮状态和耗时。", RED)
         preview = result.status == "preview"
-        error = result.status not in ("done", "preview", "stopped")
+        interrupted = not self._preview and result.status in ("paused", "stopped")
+        error = result.status not in ("done", "preview", "stopped", "paused", "needs_confirmation",
+                                      "unverified", "blocked")
         title = {
             "done": "演示结束" if self.planner_mode == "mock" else "已完成",
             "preview": "仅预览 · 未执行", "stopped": "已停止", "timeout": "已超时",
+            "paused": "已暂停", "needs_confirmation": "等你确认",
+            "unverified": "结果待核实", "blocked": "遇到阻碍",
             "max_steps": "达到步数上限", "loop": "重复操作已停止",
             "stalled": "连续失败，已停止",
         }.get(result.status, "运行出错")
         message = self._last_step if preview else result.message
-        if result.status == "stopped":
-            message = f"已执行 {result.steps} 步" if not self._preview else "已取消预览"
+        if interrupted:
+            if message in ("已急停", "已停止"):
+                message = f"已保留进度 · 本轮 {result.steps} 步"
+            if edit:
+                message = message.removesuffix("，已停止")
+        elif result.status == "stopped":
+            message = "已取消预览"
         if self.planner_mode == "mock" and result.status == "done":
             message = "离线流程已跑通，没有操作鼠标或键盘。"
-        if not preview and result.status != "stopped":
+        if not self._preview and not preview:
             thread = self._session_thread or self._task_thread
             if thread is not None:
                 assistant_note = str(message or result.message or "")
-                if self._current_board_used and self.overlay.has_board():
+                if result.status == "done" and self._current_board_used and self.overlay.has_board():
                     assistant_note = self.overlay.board_note.strip() or assistant_note
+                if interrupted:
+                    assistant_note = title + "，" + message + "。本轮尚未完成，请检查画面后再继续。"
                 thread.add_round(
                     self._session_display_task, assistant_note,
                     status=result.status, step_count=result.steps,
                 )
-                thread.set_steps(result.history)
+                if result.history:
+                    thread.set_steps(result.history)
                 self._task_thread = thread
         self._current_board_used = False
         self._session_thread = None
-        if was_continuous and result.status == "stopped":
+        if was_continuous and result.status not in ("done", "preview"):
             self._end_continuous(show_idle=False)
             was_continuous = False
         if was_continuous and self._voice_turn_user:
@@ -602,7 +733,7 @@ class SuperdiveApp(QObject):
             })
             self._voice_conversation = self._voice_conversation[-6:]
         self._voice_turn_user = ""
-        if result.status not in ("done", "preview", "stopped"):
+        if error:
             shot = self._save_failure_frame(self._last_frame, self._last_action, "final-%s" % result.status)
             if shot is not None:
                 self.window.activity.add(
@@ -612,13 +743,23 @@ class SuperdiveApp(QObject):
         self.window.activity.add(title, "只展示下一步建议。" if preview else message,
                                  RED if error else BLUE if preview else GREEN, info)
         self.window.activity.show_tab(1)
+        resumable = bool(interrupted and self._task_thread and self._task_thread.rounds)
+        if resumable:
+            self.window.editor.clear()
+            self.topbar.entry.clear()
+            self._set_resume_pending(True, message)
         self.topbar.show_result(
             title, message, preview=preview, error=error,
-            can_continue=bool(not preview and self._task_thread and self._task_thread.rounds),
+            can_continue=bool(not self._preview and self._task_thread and self._task_thread.rounds),
+            resumable=resumable,
         )
-        if self._was_visible:
+        if edit and resumable:
+            if message.startswith("已输入"):
+                self.topbar.entry.setPlaceholderText(message + "，修改要求或回车继续")
+            self.topbar.edit()
+        elif self._was_visible and self._preview:
             self.show_main()
-        if self.window.voice_output.isChecked():
+        if self.window.voice_output.isChecked() and not interrupted:
             self._speaker.speak(f"{title}。{message}"[:300])
         if was_continuous and self._continuous_active:
             self._resume_timer.start(CONTINUOUS_RESULT_HOLD_MS)
@@ -680,7 +821,7 @@ class SuperdiveApp(QObject):
                 self.open_settings(provider="qwen_realtime")
             return
         self._speaker.stop()
-        if self.window.voice_continuous.isChecked():
+        if self.window.voice_continuous.isChecked() and not self._resume_pending:
             self._start_continuous_conversation(source)
             return
         recorder = MicrophoneRecorder()

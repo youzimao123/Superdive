@@ -51,7 +51,8 @@ def compact_action(action: Any) -> dict[str, Any]:
     if "thought" in action:
         out["thought"] = _clip(action.get("thought"), 240)
     if "text" in action:
-        out["text"] = _clip(action.get("text"), 600)
+        text = " ".join(str(action.get("text") or "").split())
+        out["text"] = text if len(text) <= 600 else text[:399] + "…" + text[-200:]
     if str(action.get("action") or "") == "draw":
         if action.get("note"):
             out["note"] = _clip(action.get("note"), 900)
@@ -124,6 +125,18 @@ class TaskThread:
         latest_block = "【用户最新指令】\n" + latest
 
         parts = [header, "【最初目标】\n" + goal]
+        if self.rounds[-1].get("status") in ("paused", "stopped"):
+            # Realtime starts a new socket with no raw step history. Keep a small,
+            # factual checkpoint for it and for Chat when the step budget is tight.
+            recent = []
+            for item in self.steps[-4:]:
+                action = item.get("action", {})
+                description = action.get("action", "?")
+                if description == "type":
+                    description += " 已输入片段末尾 " + str(action.get("text", ""))[-90:]
+                recent.append(f"- {description} · {_clip(item.get('result'), 140)}")
+            checkpoint = "【中断处】只继续未完成部分，先核对当前窗口和已有内容。以最新指令为准，放弃被纠正的动作。"
+            parts.append(checkpoint + ("\n" + "\n".join(recent) if recent else ""))
         base_tokens = estimate_tokens("\n\n".join(parts + [latest_block])) + 80
         dossier_budget = max(0, min(3000, (budget - base_tokens) // 4))
         split = max(1, len(self.rounds) - RECENT_ROUNDS)

@@ -309,9 +309,16 @@ def main(argv: list[str] | None = None) -> int:
         print("日志：%s" % log_path.resolve())
         return _finish(0, interactive)
     if result.status == "stopped":
-        print("已急停（%d 步，%.1fs）。" % (result.steps, result.elapsed))
+        print("已急停（%d 步，%.1fs）。%s" % (result.steps, result.elapsed, result.message))
         print("日志：%s" % log_path.resolve())
         return _finish(130, interactive)
+    if result.status in ("paused", "needs_confirmation", "blocked", "unverified"):
+        label = {"paused": "已暂停", "needs_confirmation": "等你确认", "blocked": "遇到阻碍",
+                 "unverified": "结果待核实"}[result.status]
+        print(f"{label}：{result.message}")
+        print("本次 CLI 运行已结束。可在窗口版中修改要求、确认操作并接续任务。")
+        print("日志：%s" % log_path.resolve())
+        return _finish(1, interactive)
     if result.status == "timeout":
         print("超时停止（%d 步）：%s" % (result.steps, result.message))
         print("日志：%s" % log_path.resolve())

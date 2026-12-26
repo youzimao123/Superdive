@@ -58,6 +58,40 @@ def _screen_size() -> tuple[int, int]:
     return (int(user32.GetSystemMetrics(0)), int(user32.GetSystemMetrics(1)))
 
 
+class _GuiThreadInfo(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD), ("flags", wintypes.DWORD),
+        ("active", wintypes.HWND), ("focus", wintypes.HWND),
+        ("capture", wintypes.HWND), ("menu", wintypes.HWND),
+        ("move_size", wintypes.HWND), ("caret", wintypes.HWND),
+        ("caret_rect", wintypes.RECT),
+    ]
+
+
+@dataclass(frozen=True)
+class InputFocus:
+    window: int
+    control: int
+    pid: int
+
+
+def input_focus() -> InputFocus:
+    """Identify the foreground app and its focused child, without stealing focus."""
+    u = ctypes.windll.user32
+    u.GetForegroundWindow.restype = wintypes.HWND
+    u.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    u.GetWindowThreadProcessId.restype = wintypes.DWORD
+    u.GetGUIThreadInfo.argtypes = [wintypes.DWORD, ctypes.POINTER(_GuiThreadInfo)]
+    window = u.GetForegroundWindow()
+    pid = wintypes.DWORD()
+    tid = u.GetWindowThreadProcessId(window, ctypes.byref(pid)) if window else 0
+    info = _GuiThreadInfo()
+    info.cbSize = ctypes.sizeof(info)
+    if not tid or not u.GetGUIThreadInfo(tid, ctypes.byref(info)):
+        return InputFocus(0, 0, 0)
+    return InputFocus(int(window), int(info.focus or 0), int(pid.value))
+
+
 @dataclass(frozen=True)
 class Frame:
     """One sampled frame of the primary desktop."""
@@ -71,6 +105,7 @@ class Frame:
     cursor: tuple[int, int]
     digest: str
     jpeg: bytes
+    focus: InputFocus | None = None
 
     def pointer_in_screenshot(self) -> tuple[int, int]:
         """Return the pointer position in screenshot pixel coordinates."""
@@ -88,7 +123,10 @@ def capture_once(index: int = 0, max_width: int = 1280, jpeg_quality: int = 70) 
     if os.name != "nt":
         raise RuntimeError("Superdive MVP only supports Windows screen capture.")
     enable_dpi_awareness()
+    focus = input_focus()
     image = ImageGrab.grab(all_screens=False)
+    if input_focus() != focus:
+        raise RuntimeError("截屏时前台窗口或焦点切换，正在重新观察")
     if image.mode != "RGB":
         image = image.convert("RGB")
     screen_width, screen_height = _screen_size()
@@ -109,6 +147,7 @@ def capture_once(index: int = 0, max_width: int = 1280, jpeg_quality: int = 70) 
         cursor=_cursor_pos(),
         digest=hashlib.blake2b(jpeg, digest_size=8).hexdigest(),
         jpeg=jpeg,
+        focus=focus,
     )
 
 
@@ -125,6 +164,14 @@ class ScreenSampler:
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._error: str | None = None
+        self._cancel: threading.Event | None = None
+
+    def bind_stop_event(self, event: threading.Event) -> None:
+        self._cancel = event
+
+    def current_frame(self) -> Frame:
+        """One local check immediately before input. Never injected into the sampler queue."""
+        return capture_once(self._seq, self.max_width, self.jpeg_quality)
 
     def start(self) -> None:
         if self._thread is not None and self._thread.is_alive():
@@ -170,6 +217,8 @@ class ScreenSampler:
         deadline = time.monotonic() + max(0.0, float(timeout))
         with self._cond:
             while True:
+                if self._stop.is_set() or (self._cancel is not None and self._cancel.is_set()):
+                    return None
                 frame = self._latest
                 if (frame is not None
                         and (after_seq is None or frame.index > after_seq)
@@ -178,7 +227,7 @@ class ScreenSampler:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     return None
-                self._cond.wait(remaining)
+                self._cond.wait(min(remaining, 0.03) if self._cancel is not None else remaining)
 
     @property
     def last_error(self) -> str | None:

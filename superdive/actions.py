@@ -15,7 +15,7 @@ from .board import (
     BoardError, MAX_BOARD_NOTE_CHARS, MAX_BOARD_SVG_CHARS, MAX_BOARD_TITLE_CHARS,
     sanitize_svg,
 )
-from .capture import Frame
+from .capture import Frame, InputFocus, input_focus
 
 SUPPORTED_ACTIONS = (
     "click",
@@ -99,6 +99,23 @@ _PUNCTUATION_VK = {
     "]": 0xDD,
     "`": 0xC0,
 }
+
+
+class InputInterrupted(Exception):
+    """Hand control back. Never retry a partially executed input automatically."""
+
+    def __init__(self, message: str, *, typed: int | None = None):
+        super().__init__(message)
+        self.typed = typed
+
+
+def check_input(stop_event: Any, focus: InputFocus | None = None) -> None:
+    if stop_event is not None and stop_event.is_set():
+        raise InputInterrupted("已停止")
+    if focus is not None and (
+        not focus.window or focus.pid == os.getpid() or input_focus() != focus
+    ):
+        raise InputInterrupted("窗口或输入焦点已切换，请检查目标后继续")
 
 
 class ActionError(ValueError):
@@ -266,6 +283,13 @@ def normalize_action(payload: Any) -> dict[str, Any]:
         out.update({"clear": clear, "svg": svg, "note": note, "title": title})
     elif name == "done":
         out["summary"] = _text(payload, "summary", MAX_SUMMARY_CHARS) or "done"
+        if "status" in payload:
+            status = _text(payload, "status", 30)
+            if status not in ("done", "needs_confirmation", "blocked", "unverified"):
+                raise ActionError("unknown completion status")
+            out["status"] = status
+    if payload.get("requires_confirmation") is True:
+        out["requires_confirmation"] = True
     return out
 
 
@@ -296,7 +320,7 @@ def _name_key(name: str) -> str:
     return re.sub(r"[^\w]+", " ", name.lower()).strip()
 
 
-def find_start_menu_shortcut(query: str, roots: list[Path] | None = None) -> Path | None:
+def find_start_menu_shortcut(query: str, roots: list[Path] | None = None, *, stop_event=None) -> Path | None:
     """Find the best Start-menu .lnk whose name matches a human app name (e.g. 'WPS')."""
 
     wanted = _name_key(query)
@@ -308,12 +332,15 @@ def find_start_menu_shortcut(query: str, roots: list[Path] | None = None) -> Pat
         if not root.is_dir():
             continue
         try:
-            files = list(root.rglob("*"))
+            files = []
+            for path in root.rglob("*"):
+                check_input(stop_event)
+                if path.suffix.lower() == ".lnk":
+                    files.append(path)
         except OSError:
             continue
         for path in files:
-            if path.suffix.lower() != ".lnk":
-                continue
+            check_input(stop_event)
             stem = _name_key(path.stem)
             if not stem:
                 continue
@@ -351,11 +378,12 @@ def _is_windows_settings_query(query: str) -> bool:
     return _name_key(query) in _SETTINGS_QUERIES
 
 
-def _wait_for_settings_window(before: set[int], timeout: float = 5.0) -> dict[str, Any] | None:
+def _wait_for_settings_window(before: set[int], timeout: float = 5.0, stop_event=None) -> dict[str, Any] | None:
     """Find the real Windows Settings window (not File Converter Settings)."""
 
     deadline = time.monotonic() + max(0.2, timeout)
     while time.monotonic() < deadline:
+        check_input(stop_event)
         found: list[dict[str, Any]] = []
         for window in _list_candidate_windows():
             try:
@@ -368,12 +396,13 @@ def _wait_for_settings_window(before: set[int], timeout: float = 5.0) -> dict[st
         if found:
             new = [window for window in found if int(window.get("hwnd") or 0) not in before]
             return max(new or found, key=lambda item: int(item.get("area") or 0))
-        time.sleep(0.15)
+        _sleep_interruptible(0.15, stop_event)
     return None
 
 
-def _launch_windows_settings() -> str:
+def _launch_windows_settings(stop_event=None) -> str:
     before = {int(window["hwnd"]) for window in _list_candidate_windows()}
+    check_input(stop_event)
     try:
         os.startfile("ms-settings:")  # type: ignore[attr-defined]
     except OSError as exc:
@@ -382,7 +411,8 @@ def _launch_windows_settings() -> str:
             kind="settings_launch_failed",
             hint="请按 Win+I 或从开始菜单打开设置后再试。",
         ) from exc
-    target = _wait_for_settings_window(before)
+    target = _wait_for_settings_window(before, stop_event=stop_event)
+    check_input(stop_event)
     if target is None:
         return "opened Windows Settings via ms-settings: (window not found yet)"
     focused = _activate_window(int(target["hwnd"]))
@@ -469,7 +499,8 @@ def _title_matches(title: str, hint: str) -> bool:
     return hint_key in title_key or title_key in hint_key
 
 
-def _wait_for_launched_window(before: set[int], title_hint: str, timeout: float = 5.0) -> dict[str, Any] | None:
+def _wait_for_launched_window(before: set[int], title_hint: str, timeout: float = 5.0,
+                              stop_event=None) -> dict[str, Any] | None:
     """Find the new main window (or an already-running window matching the app hint)."""
 
     deadline = time.monotonic() + max(0.2, timeout)
@@ -478,6 +509,7 @@ def _wait_for_launched_window(before: set[int], title_hint: str, timeout: float 
     first_seen: float | None = None
     hint_window: dict[str, Any] | None = None
     while time.monotonic() < deadline:
+        check_input(stop_event)
         windows = _list_candidate_windows()
         new = [w for w in windows if w["hwnd"] not in before]
         if new:
@@ -493,7 +525,7 @@ def _wait_for_launched_window(before: set[int], title_hint: str, timeout: float 
             hint_window = max(matches, key=lambda w: w["area"])
         if best is None and hint_window is not None and time.monotonic() - started >= 0.55:
             return hint_window
-        time.sleep(0.12)
+        _sleep_interruptible(0.12, stop_event)
     return best or hint_window
 
 
@@ -819,6 +851,8 @@ class _WindowPointer:
         if not self.hwnd:
             raise ActionError("没有找到目标窗口", kind="window_not_found")
         self.target = _window_details(self.hwnd)
+        if self.target.get("pid") == os.getpid():
+            raise InputInterrupted("操作位置被 Superdive 遮挡，请移开悬浮条后继续")
         self.target["elevated"] = _is_process_elevated(self.target["pid"])
         self.root = int(u.GetAncestor(self.hwnd, 2) or self.hwnd)  # GA_ROOT
         self.root_details = _window_details(self.root) if self.root and self.root != self.hwnd else self.target
@@ -932,28 +966,51 @@ def _real_mouse_move(x: int, y: int) -> None:
     )])
 
 
-def _real_mouse_click(x: int, y: int, count: int = 1) -> None:
+def _check_pointer(x: int, y: int, hwnd: int, stop_event: Any) -> None:
+    check_input(stop_event)
+    u = ctypes.windll.user32
+    u.WindowFromPoint.argtypes = [wintypes.POINT]
+    u.WindowFromPoint.restype = wintypes.HWND
+    pos = wintypes.POINT()
+    if (not u.GetCursorPos(ctypes.byref(pos)) or abs(pos.x-x) > 2 or abs(pos.y-y) > 2
+            or u.WindowFromPoint(pos) != hwnd):
+        raise InputInterrupted("鼠标或目标窗口已移动，请检查后继续")
+
+
+def _real_mouse_click(x: int, y: int, count: int = 1, *, stop_event=None, hwnd=None) -> None:
     """Click like a person would; required by UWP/XAML windows that ignore posted messages."""
 
+    check_input(stop_event)
     _real_mouse_move(x, y)
     time.sleep(0.06)
     for index in range(count):
+        check_input(stop_event)
+        if hwnd:
+            _check_pointer(x, y, hwnd, stop_event)
         _send_inputs([_mouse_input(_MOUSEEVENTF_LEFTDOWN)])
-        time.sleep(0.035)
-        _send_inputs([_mouse_input(_MOUSEEVENTF_LEFTUP)])
+        try:
+            time.sleep(0.035)
+        finally:
+            _send_inputs([_mouse_input(_MOUSEEVENTF_LEFTUP)])
         if index + 1 < count:
             time.sleep(0.08)
 
 
-def _real_mouse_scroll(x: int, y: int, amount: int) -> None:
+def _real_mouse_scroll(x: int, y: int, amount: int, *, stop_event=None, hwnd=None) -> None:
+    check_input(stop_event)
     _real_mouse_move(x, y)
     time.sleep(0.04)
+    check_input(stop_event)
+    if hwnd:
+        _check_pointer(x, y, hwnd, stop_event)
     _send_inputs([_mouse_input(_MOUSEEVENTF_WHEEL, 0, 0, int(amount) * 120)])
 
 
 def _click(x: int, y: int, count: int = 1, *, force_real: bool = False,
-           learned_roots: set[int] | None = None) -> str:
+           learned_roots: set[int] | None = None, stop_event=None) -> str:
+    check_input(stop_event)
     target = _WindowPointer(x, y, activate=True, allow_chrome=True)
+    check_input(stop_event)
     if getattr(target, "non_client", False) is True:
         return target.chrome_click(count)
     tag = _target_tag(getattr(target, "target", {}) or {})
@@ -961,7 +1018,8 @@ def _click(x: int, y: int, count: int = 1, *, force_real: bool = False,
     root = int(getattr(target, "root", 0) or 0)
     learned = bool(learned_roots and root in learned_roots)
     if force_real or known_modern or learned:
-        _real_mouse_click(x, y, count)
+        checks = {"stop_event": stop_event, "hwnd": target.hwnd} if stop_event is not None else {}
+        _real_mouse_click(x, y, count, **checks)
         if learned_roots is not None and root:
             learned_roots.add(root)
         mode = "real mouse fallback" if force_real and not known_modern and not learned else "real mouse"
@@ -970,9 +1028,12 @@ def _click(x: int, y: int, count: int = 1, *, force_real: bool = False,
         )
     target.send(0x0200, x, y)
     for i in range(count):
+        check_input(stop_event)
         target.send(0x0203 if i else 0x0201, x, y, 1)
-        time.sleep(0.035)
-        target.send(0x0202, x, y)
+        try:
+            time.sleep(0.035)
+        finally:
+            target.send(0x0202, x, y)
         if count > 1:
             time.sleep(0.07)
     return "clicked screen (%d, %d)%s via virtual mouse [%s]" % (
@@ -980,16 +1041,21 @@ def _click(x: int, y: int, count: int = 1, *, force_real: bool = False,
     )
 
 
-def _drag(x1: int, y1: int, x2: int, y2: int) -> None:
+def _drag(x1: int, y1: int, x2: int, y2: int, stop_event=None) -> None:
     target = _WindowPointer(x1, y1, activate=True)
+    check_input(stop_event)
     target.send(0x0200, x1, y1)
+    x, y = x1, y1
+    check_input(stop_event)
     target.send(0x0201, x1, y1, 1)
     try:
         for i in range(1, 15):
-            target.send(0x0200, round(x1 + (x2-x1)*i/14), round(y1 + (y2-y1)*i/14), 1)
+            check_input(stop_event)
+            x, y = round(x1 + (x2-x1)*i/14), round(y1 + (y2-y1)*i/14)
+            target.send(0x0200, x, y, 1)
             time.sleep(0.015)
     finally:
-        target.send(0x0202, x2, y2)
+        target.send(0x0202, x, y)
 
 
 def _key_down(vk: int) -> None:
@@ -1000,32 +1066,46 @@ def _key_up(vk: int) -> None:
     _send_inputs([_keyboard_input(vk=vk, flags=_KEYEVENTF_KEYUP)])
 
 
-def _press_combo(keys: list[str]) -> None:
+def _press_combo(keys: list[str], stop_event=None, focus: InputFocus | None = None) -> None:
     vks = [_vk_for(name) for name in keys]
-    for vk in vks:
-        _key_down(vk)
-        time.sleep(0.02)
-    for vk in reversed(vks):
-        _key_up(vk)
-        time.sleep(0.02)
+    held = []
+    try:
+        for vk in vks:
+            check_input(stop_event, focus)
+            _key_down(vk)
+            held.append(vk)
+            time.sleep(0.02)
+    finally:
+        failed = None
+        for vk in reversed(held):
+            try:
+                _key_up(vk)
+            except OSError as exc:
+                failed = exc
+        if failed:
+            raise failed
 
 
-def _type_text(text: str) -> None:
-    for char in text:
-        if char == "\n" or char == "\r":
-            _key_down(_VK_RETURN)
-            _key_up(_VK_RETURN)
-        elif char == "\t":
-            _key_down(_VK_TAB)
-            _key_up(_VK_TAB)
+def _type_text(text: str, stop_event=None, focus: InputFocus | None = None) -> None:
+    for index, char in enumerate(text):
+        # One SendInput batch per character, including surrogate pairs and key-up.
+        batch = []
+        if char in "\n\r\t":
+            vk = _VK_TAB if char == "\t" else _VK_RETURN
+            batch = [_keyboard_input(vk=vk), _keyboard_input(vk=vk, flags=_KEYEVENTF_KEYUP)]
         else:
             units = char.encode("utf-16-le")
             for offset in range(0, len(units), 2):
                 unit = int.from_bytes(units[offset:offset + 2], "little")
-                _send_inputs([
+                batch.extend((
                     _keyboard_input(scan=unit, flags=_KEYEVENTF_UNICODE),
                     _keyboard_input(scan=unit, flags=_KEYEVENTF_UNICODE | _KEYEVENTF_KEYUP),
-                ])
+                ))
+        try:
+            check_input(stop_event, focus)
+        except InputInterrupted as exc:
+            raise InputInterrupted(f"已输入 {index}/{len(text)} 个字符，{exc}", typed=index) from exc
+        _send_inputs(batch)
         time.sleep(0.002)
 
 
@@ -1067,18 +1147,20 @@ class WindowsExecutor:
         name = action.get("action")
         if name not in ("click", "double_click"):
             raise ActionError("real-mouse retry only supports click/double_click")
+        check_input(stop_event, frame.focus)
         x, y = scale_point(action["x"], action["y"], frame)
         return _click(x, y, count=2 if name == "double_click" else 1,
-                      force_real=True, learned_roots=self._learned_roots())
+                      force_real=True, learned_roots=self._learned_roots(), stop_event=stop_event)
 
     def execute(self, action: dict[str, Any], frame: Frame, stop_event: Any = None) -> str:
         name = action["action"]
+        check_input(stop_event, None if name in ("wait", "draw") else frame.focus)
         if name == "done":
             raise ActionError("done actions do not execute")
         if name in ("click", "double_click"):
             x, y = scale_point(action["x"], action["y"], frame)
             return _click(x, y, count=2 if name == "double_click" else 1,
-                          learned_roots=self._learned_roots())
+                          learned_roots=self._learned_roots(), stop_event=stop_event)
         if name == "draw":
             parts = []
             if action.get("clear"):
@@ -1095,33 +1177,36 @@ class WindowsExecutor:
         if name == "drag":
             x1, y1 = scale_point(action["from_x"], action["from_y"], frame)
             x2, y2 = scale_point(action["to_x"], action["to_y"], frame)
-            _drag(x1, y1, x2, y2)
+            _drag(x1, y1, x2, y2, stop_event)
             return "dragged screen (%d, %d) -> (%d, %d)" % (x1, y1, x2, y2)
         if name == "type":
-            _type_text(action["text"])
+            _type_text(action["text"], stop_event, frame.focus)
             return "typed %d characters" % len(action["text"])
         if name == "key":
-            _press_combo(action["keys"])
+            _press_combo(action["keys"], stop_event, frame.focus)
             return "pressed " + "+".join(action["keys"])
         if name == "launch":
             if _is_windows_settings_query(action["app"]):
-                return _launch_windows_settings()
-            shortcut = find_start_menu_shortcut(action["app"])
+                return _launch_windows_settings(stop_event)
+            shortcut = find_start_menu_shortcut(action["app"], stop_event=stop_event)
+            check_input(stop_event, frame.focus)
             if shortcut is None:
                 raise ActionError("no Start-menu shortcut matches %r (try a shorter app name such as 'WPS Office')" % action["app"])
             before = {w["hwnd"] for w in _list_candidate_windows()}
+            check_input(stop_event, frame.focus)
             try:
                 os.startfile(str(shortcut))  # type: ignore[attr-defined]
             except OSError as exc:
                 raise OSError("could not launch shortcut %s: %s" % (shortcut.name, exc)) from exc
-            target = _wait_for_launched_window(before, action["app"])
+            target = _wait_for_launched_window(before, action["app"], stop_event=stop_event)
+            check_input(stop_event)
             if target is not None:
                 focused = _activate_window(target["hwnd"])
                 if focused:
                     return "launched Start-menu shortcut %s and focused window %r" % (shortcut.name, target["title"])
                 return "launched Start-menu shortcut %s; window %r was found but could not be focused" % (
                     shortcut.name, target["title"])
-            time.sleep(0.35)
+            _sleep_interruptible(0.35, stop_event)
             return "launched Start-menu shortcut %s (no visible app window became available yet)" % shortcut.name
         if name == "scroll":
             if "x" in action and "y" in action:
@@ -1129,9 +1214,11 @@ class WindowsExecutor:
             else:
                 x, y = frame.cursor
             pointer = _WindowPointer(x, y)
+            check_input(stop_event, frame.focus)
             root = int(getattr(pointer, "root", 0) or 0)
             if getattr(pointer, "real_mouse", False) is True or root in self._learned_roots():
-                _real_mouse_scroll(x, y, action["amount"])
+                checks = {"stop_event": stop_event, "hwnd": pointer.hwnd} if stop_event is not None else {}
+                _real_mouse_scroll(x, y, action["amount"], **checks)
                 return "scrolled %s %d notch(es) via real mouse" % (
                     "up" if action["amount"] > 0 else "down", abs(action["amount"]),
                 )

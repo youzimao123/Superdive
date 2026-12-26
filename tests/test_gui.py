@@ -1,15 +1,18 @@
 """Desktop UI regression tests. No real screen sampling, key input or API calls."""
 
 import io
+import json
 import os
 import sys
+import threading
 import time
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from PySide6.QtCore import QRect, Qt
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QDialog, QLineEdit
 from PIL import Image
 
@@ -53,6 +56,182 @@ class DesktopUiTests(unittest.TestCase):
         self.assertEqual(self.window.editor.toPlainText(), self.window.activity.examples[0].text())
         self.assertFalse(self.client.session_active)
         self.assertFalse((self.profile / "runs").exists())
+
+    def _offline_run(self):
+        from superdive.safety import StopSignal
+        from tests.test_loop import FakeExecutor, FakeSampler
+
+        sampler = FakeSampler()
+        sampler.start = sampler.stop = lambda: None
+        self.enterContext(patch("superdive.gui.ScreenSampler", return_value=sampler))
+        self.enterContext(patch("superdive.gui.KillSwitch", side_effect=lambda: Mock(stop_event=StopSignal())))
+        self.enterContext(patch.object(self.client.overlay, "show_for_session"))
+        executor = FakeExecutor()
+        self.enterContext(patch("superdive.gui.WindowsExecutor", return_value=executor))
+        self.client.control_consent = True
+        self.client.planner_mode = "openai"
+        self.client._launch_timer.setInterval(5)
+        self.window.editor.setPlainText("把图改成柱状图")
+        return executor
+
+    def _wait_for(self, predicate):
+        end = time.monotonic() + 1.5
+        while not predicate() and time.monotonic() < end:
+            self.qt.processEvents()
+            time.sleep(0.003)
+        self.qt.processEvents()
+        self.assertTrue(predicate())
+
+    def test_pause_before_capture_edit_keyboard_and_resume_with_latest_instruction(self):
+        from tests.test_loop import RecordingPlanner
+
+        self._offline_run()
+        planner = RecordingPlanner([{"action": "done", "summary": "已切换到折线图"}])
+        with patch.object(self.client, "_make_planner", return_value=planner):
+            self.assertTrue(self.client.start_task())
+            self.assertFalse(self.bar.revise_button.isHidden())
+            first_id = self.client._session_thread.thread_id
+            self.client.summoned.emit()
+            self._wait_for(lambda: not self.client.session_active)
+            self.assertEqual(self.client.last_result.status, "paused")
+            self.assertEqual(self.bar.pages.currentWidget(), self.bar.idle)
+            self.assertFalse(self.bar.entry.isHidden())
+            self.assertTrue(self.bar.resuming)
+            self.assertFalse(self.window.editor.isReadOnly())
+            self.assertEqual(planner.calls, 0)
+            self.bar.entry.insert("换折线图，图例放右边")
+            QTest.keyClick(self.bar.entry, Qt.Key.Key_Return)
+            self.assertTrue(self.client.session_active)
+            self.assertEqual(self.client._session_thread.thread_id, first_id)
+            self.assertIn("柱状图", self.client._last_task)
+            self.assertIn("【用户最新指令】\n换折线图，图例放右边", self.client._last_task)
+            self.assertIn("【中断处】", self.client._last_task)
+            self._wait_for(lambda: not self.client.session_active)
+            self.assertEqual(planner.calls, 1)
+            self.assertEqual(self.client.last_result.status, "done")
+
+    def test_slow_old_plan_and_signals_do_not_overwrite_corrected_run(self):
+        from superdive.loop import LoopResult
+        from tests.test_loop import ScriptedPlanner
+
+        executor = self._offline_run()
+        entered, release, returned = threading.Event(), threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+
+        def slow(*args, **kwargs):
+            entered.set()
+            release.wait(3)
+            returned.set()
+            return {"action": "click", "x": 11, "y": 12}
+
+        new = ScriptedPlanner([{"action": "done", "summary": "已改成折线图"}])
+        with patch.object(self.client, "_make_planner", side_effect=[Mock(plan=slow), new]):
+            self.client.start_task()
+            self._wait_for(entered.is_set)
+            old = self.client._generation
+            self.bar.revise_button.click()
+            self._wait_for(lambda: not self.client.session_active)
+            recorded = json.loads(self.client.current_log.with_name("result.json").read_text("utf-8"))
+            self.assertEqual(recorded["status"], "paused")
+            self.assertIsInstance(recorded["stop_ack_ms"], int)
+            self.bar.entry.insert("换折线图")
+            self.bar.resume_go.click()
+            self.client.step_ready.emit(old, {"bad": "stale"})
+            self.client.finished.emit(old, LoopResult("done", 5, "旧结果"))
+            release.set()
+            self._wait_for(lambda: returned.is_set() and not self.client.session_active)
+            self.assertEqual(self.bar.summary.text(), "已改成折线图")
+            self.assertEqual(executor.calls, [])
+            self.assertEqual(len(self.client._task_thread.rounds), 2)
+
+    def test_editing_replaces_continuous_voice_with_one_shot_draft(self):
+        self._offline_run()
+        self.window.voice_input.setChecked(True)
+        self.window.voice_continuous.setChecked(True)
+        with patch.object(self.client, "_make_planner", return_value=object()), \
+                patch("superdive.gui.MicrophoneRecorder") as recorder, \
+                patch("superdive.gui.ContinuousListener") as listener:
+            self.client.start_task()
+            self.bar.revise_button.click()
+            self.bar.mic.click()
+            recorder.return_value.start.assert_called_once()
+            listener.assert_not_called()
+            self.bar.edit_stop.click()
+            recorder.return_value.cancel.assert_called_once()
+            self.assertFalse(self.client.session_active)
+            self.assertFalse(self.client._resume_timer.isActive())
+            self.assertEqual(self.bar.result_title.text(), "已停止")
+
+    def test_old_model_confirmation_summary_is_not_labeled_success(self):
+        from tests.test_loop import ScriptedPlanner
+
+        executor = self._offline_run()
+        planner = ScriptedPlanner([{"action": "done", "summary": "需要你确认后才能发送，目前还没有发送。"}])
+        with patch.object(self.client, "_make_planner", return_value=planner):
+            self.client.start_task()
+            self._wait_for(lambda: not self.client.session_active)
+            self.assertEqual(self.bar.result_title.text(), "等你确认")
+            self.assertEqual(executor.calls, [])
+
+    def test_first_stop_preserves_progress_never_auto_resumes(self):
+        from tests.test_loop import ScriptedPlanner
+
+        self._offline_run()
+        planner = ScriptedPlanner([{"action": "done", "summary": "ok"}])
+        with patch.object(self.client, "_make_planner", return_value=planner):
+            self.client.start_task()
+            self.client._continuous_active = True
+            self.bar.stop_button.click()
+            self.assertFalse(self.client._continuous_active)
+            self.assertFalse(self.client._resume_timer.isActive())
+            self.assertEqual(self.client._task_thread.rounds[0]["status"], "stopped")
+            self.assertEqual(self.bar.resume_button.text(), "接着做")
+            self.assertFalse(self.bar.change_button.isHidden())
+            QTest.qWait(40)
+            self.assertEqual(planner.calls, 0)
+            self.bar.resume_button.click()
+            self.assertTrue(self.client.session_active)
+            self.assertIn("只做剩下的步骤", self.client._last_task)
+            self._wait_for(lambda: not self.client.session_active)
+            self.assertEqual(planner.calls, 1)
+            self.bar.continue_button.click()
+            self.assertIsNone(self.client._task_thread)
+            self.assertFalse(self.bar.resuming)
+
+    def test_approval_does_not_execute_until_button_clicked(self):
+        from tests.test_loop import ScriptedPlanner
+
+        executor = self._offline_run()
+        planner = ScriptedPlanner([{"action": "key", "keys": ["delete"]},
+                                   {"action": "done", "summary": "ok"}])
+        with patch.object(self.client, "_make_planner", return_value=planner):
+            self.client.start_task()
+            self._wait_for(lambda: self.client._approval is not None)
+            self.assertEqual(self.bar.phase.text(), "等你确认")
+            self.assertEqual(executor.calls, [])
+            self.bar.approve_button.click()
+            self._wait_for(lambda: not self.client.session_active)
+            self.assertEqual(executor.calls, ["key"])
+
+    def test_pause_during_review_invalidates_approval_and_escape_stops_editing(self):
+        from tests.test_loop import ScriptedPlanner
+
+        executor = self._offline_run()
+        planner = ScriptedPlanner([{"action": "key", "keys": ["delete"]}])
+        with patch.object(self.client, "_make_planner", return_value=planner):
+            self.client.start_task()
+            self._wait_for(lambda: self.client._approval is not None)
+            self.bar.revise_button.click()
+            self.bar.approve_button.click()
+            self._wait_for(lambda: not self.client.session_active)
+            self.assertEqual(executor.calls, [])
+            self.assertIsNone(self.client._approval)
+            self.bar.entry.insert("换个要求")
+            QTest.keyClick(self.bar.entry, Qt.Key.Key_Escape)
+            self.qt.processEvents()
+            self.assertEqual(self.bar.result_title.text(), "已停止")
+            self.assertFalse(self.window.editor.toPlainText())
+            self.assertFalse(self.client.session_active)
 
     def test_preview_and_execute_in_both_windows(self):
         self.window.mode_buttons[1].click()
